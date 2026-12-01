@@ -193,6 +193,9 @@ importers:
       '@flux402/sdk':
         specifier: workspace:*
         version: link:../../packages/sdk
+      '@stellar/stellar-sdk':
+        specifier: ^17.4.0
+        version: 17.4.0(debug@4.4.3)
       fastify:
         specifier: ^5.2.1
         version: 5.12.8

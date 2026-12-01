@@ -1,6 +1,9 @@
 import crypto from "node:crypto";
+import type { SignedVoucher } from "@flux402/sdk";
+import { buildBatchSettleTx, submitSignedTx } from "@flux402/sdk/soroban";
+import { Keypair, TransactionBuilder } from "@stellar/stellar-sdk";
 import type { AppConfig } from "./config.js";
-import type { FluxStore, SettlementRow } from "./db.js";
+import type { FluxStore, SettlementRow, VoucherRow } from "./db.js";
 import type { SorobanIndexer } from "./indexer.js";
 
 export interface BatchSettleResult {
@@ -11,11 +14,33 @@ export interface BatchSettleResult {
 }
 
 export class BatchSettler {
+  private autoTimer: NodeJS.Timeout | null = null;
+
   constructor(
     private readonly store: FluxStore,
     private readonly indexer: SorobanIndexer,
     private readonly config: AppConfig,
   ) {}
+
+  startAutoSettler(): void {
+    if (this.autoTimer || this.config.autoSettleIntervalMs <= 0) return;
+    this.autoTimer = setInterval(() => {
+      const stats = this.store.getStats();
+      if (
+        BigInt(stats.totalPendingStroops) >=
+        BigInt(this.config.autoSettleThresholdStroops)
+      ) {
+        void this.settleAllPending();
+      }
+    }, this.config.autoSettleIntervalMs);
+  }
+
+  stopAutoSettler(): void {
+    if (this.autoTimer) {
+      clearInterval(this.autoTimer);
+      this.autoTimer = null;
+    }
+  }
 
   async settleAllPending(): Promise<BatchSettleResult> {
     const vaults = this.store.listVaults();
@@ -36,14 +61,61 @@ export class BatchSettler {
     let grandTotalDelta = 0n;
 
     const now = Math.floor(Date.now() / 1000);
-    const mode: "soroban" | "sandbox" = this.config.vaultContractId
-      ? "soroban"
-      : "sandbox";
+    const canSubmitOnChain = Boolean(
+      this.config.vaultContractId && this.config.providerSecretKey,
+    );
 
     for (const [providerAddress, providerVaults] of byProvider.entries()) {
       let batchDelta = 0n;
       let batchVouchers = 0;
-      const txHash = crypto.randomBytes(32).toString("hex");
+      const latestVouchers: SignedVoucher[] = [];
+
+      for (const v of providerVaults) {
+        const latest = this.store.db
+          .prepare(
+            "SELECT * FROM vouchers WHERE vault_id = ? AND settled_tx_hash IS NULL ORDER BY nonce DESC LIMIT 1",
+          )
+          .get(v.id) as unknown as VoucherRow | undefined;
+
+        if (latest) {
+          latestVouchers.push({
+            domainId: this.config.domainId,
+            vaultId: String(latest.vault_id),
+            cumulativeAmount: latest.cumulative_amount,
+            nonce: String(latest.nonce),
+            expiresAt: String(latest.expires_at),
+            signature: latest.signature,
+          });
+        }
+      }
+
+      let txHash = crypto.randomBytes(32).toString("hex");
+      let mode: "soroban" | "sandbox" = "sandbox";
+
+      if (canSubmitOnChain && latestVouchers.length > 0) {
+        try {
+          const kp = Keypair.fromSecret(this.config.providerSecretKey);
+          const { xdr } = await buildBatchSettleTx({
+            rpcUrl: this.config.sorobanRpcUrl,
+            networkPassphrase: this.config.networkPassphrase,
+            vaultContractId: this.config.vaultContractId,
+            provider: kp.publicKey(),
+            vouchers: latestVouchers,
+          });
+          const tx = TransactionBuilder.fromXDR(xdr, this.config.networkPassphrase);
+          tx.sign(kp);
+          const res = await submitSignedTx({
+            rpcUrl: this.config.sorobanRpcUrl,
+            networkPassphrase: this.config.networkPassphrase,
+            signedXdr: tx.toXDR(),
+          });
+          txHash = res.hash;
+          mode = "soroban";
+        } catch {
+          // If vault was created in local sandbox (not on-chain), fall back cleanly to sandbox batch
+          mode = "sandbox";
+        }
+      }
 
       for (const v of providerVaults) {
         const delta = BigInt(v.pending_cumulative) - BigInt(v.settled);
@@ -91,6 +163,7 @@ export class BatchSettler {
       this.indexer.recordLocalEvent("vault:batch_settle", {
         provider: providerAddress,
         txHash,
+        mode,
         vaultCount: providerVaults.length,
         voucherCount: batchVouchers,
         totalDelta: batchDelta.toString(),

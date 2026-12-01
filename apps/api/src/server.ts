@@ -39,6 +39,7 @@ export async function buildServer(
   registerDashboardRoutes(app, store, indexer, settler, config);
 
   app.addHook("onClose", async () => {
+    settler.stopAutoSettler();
     indexer.stop();
     store.close();
   });

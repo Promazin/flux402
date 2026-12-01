@@ -1,8 +1,9 @@
 import { buildServer } from "./server.js";
 
 async function main() {
-  const { app, indexer, config } = await buildServer();
+  const { app, indexer, settler, config } = await buildServer();
   indexer.start();
+  settler.startAutoSettler();
   await app.listen({ port: config.port, host: "0.0.0.0" });
   console.log(`Flux402 API listening on http://localhost:${config.port}`);
 }
