@@ -94,3 +94,40 @@ Open `http://localhost:5173`, navigate to **402 AI Playground**, click **Provisi
 STELLAR_SOURCE_ACCOUNT=alice ./scripts/deploy-testnet.sh
 ```
 Set the printed `REGISTRY_CONTRACT_ID`, `VAULT_CONTRACT_ID`, and `DOMAIN_ID` in your `.env` to point `@flux402/api` and the Soroban event indexer at your live Testnet contracts.
+
+---
+
+## Live Stellar Testnet Deployment
+
+The Soroban contracts are deployed and initialized on **Stellar Testnet**:
+
+| Contract | Testnet Contract ID | Explorer |
+| :--- | :--- | :--- |
+| `provider-registry` | `CAHOKCSACB6ZN7UPZTSBWYBFCEWD3IZWV57FRJZN7JLR7PI5LYNHRFRO` | [Stellar Lab](https://lab.stellar.org/r/testnet/contract/CAHOKCSACB6ZN7UPZTSBWYBFCEWD3IZWV57FRJZN7JLR7PI5LYNHRFRO) |
+| `meter-vault` | `CCLYZ327UG5BMLZA4MSIU27G7CBHRRQ4FQMTDGZ5JIXHOYOLAP2OO4GZ` | [Stellar Lab](https://lab.stellar.org/r/testnet/contract/CCLYZ327UG5BMLZA4MSIU27G7CBHRRQ4FQMTDGZ5JIXHOYOLAP2OO4GZ) |
+| Token (Native XLM SAC) | `CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC` | — |
+
+Copy `.env.example` to `.env` to run `@flux402/api` against Testnet, and connect **Freighter** in the **Metered Vaults** tab to sign `open_vault` transactions on-chain.
+
+---
+
+## Dynamic HTTP 402 Proxy & Provider Onboarding
+
+Register any custom API endpoint in the **Providers** tab (or `POST /api/providers`). Flux402 automatically exposes a pay-per-call metered proxy at:
+
+```text
+ALL /v1/proxy/:providerId
+```
+
+Requests without valid `X-Flux402-*` cumulative voucher headers receive `402 Payment Required` with the provider's price and `domain_id`; paid requests are forwarded to `upstream_url` (or echoed in sandbox mode).
+
+---
+
+## Docker Compose (Production)
+
+```bash
+docker compose up --build -d
+```
+
+- Web UI & Nginx reverse proxy: `http://localhost:5173`
+- API Gateway & SQLite volume (`flux402_data`): `http://localhost:4020`
