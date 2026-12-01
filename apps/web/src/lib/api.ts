@@ -5,6 +5,7 @@ export interface Provider {
   name: string;
   description: string;
   endpoint_base: string;
+  upstream_url: string;
   price_per_call: string;
   active: number;
   created_at: number;
@@ -59,6 +60,7 @@ export interface DashboardStats {
   totalSettledStroops: string;
   totalPendingStroops: string;
   domainId: string;
+  networkPassphrase: string;
   indexer: {
     mode: "soroban-rpc" | "sandbox";
     running: boolean;
@@ -91,6 +93,46 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
 export const api = {
   getStats: () => requestJson<DashboardStats>("/api/stats"),
   getProviders: () => requestJson<{ providers: Provider[] }>("/api/providers"),
+  createProvider: (payload: {
+    name: string;
+    description: string;
+    owner: string;
+    payout: string;
+    endpointBase: string;
+    upstreamUrl?: string;
+    pricePerCall: string;
+  }) =>
+    requestJson<{ provider: Provider }>("/api/providers", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  setProviderStatus: (id: number, active: boolean) =>
+    requestJson<{ provider: Provider }>(`/api/providers/${id}/status`, {
+      method: "PATCH",
+      body: JSON.stringify({ active }),
+    }),
+  prepareOpenVaultTx: (payload: {
+    consumer: string;
+    providerId: number;
+    signerPubkey: string;
+    deposited: string;
+    maxSpend: string;
+  }) =>
+    requestJson<{ xdr: string; networkPassphrase: string }>(
+      "/api/tx/prepare-open-vault",
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    ),
+  submitSignedTx: (signedXdr: string) =>
+    requestJson<{ hash: string; status: string; ledger?: number }>(
+      "/api/tx/submit",
+      {
+        method: "POST",
+        body: JSON.stringify({ signedXdr }),
+      },
+    ),
   getVaults: () => requestJson<{ vaults: Vault[] }>("/api/vaults"),
   createVault: (payload: {
     consumer: string;

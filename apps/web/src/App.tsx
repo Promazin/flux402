@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
-import { Activity, Layers, Terminal, Vault as VaultIcon, Wallet, Zap } from "lucide-react";
+import { Activity, Layers, Server, Terminal, Vault as VaultIcon, Wallet, Zap } from "lucide-react";
 import { Overview } from "./components/Overview.tsx";
 import { Playground } from "./components/Playground.tsx";
+import { ProviderOnboarding } from "./components/ProviderOnboarding.tsx";
 import { SettlementExplorer } from "./components/SettlementExplorer.tsx";
 import { VaultManager } from "./components/VaultManager.tsx";
 import {
@@ -14,7 +15,7 @@ import {
 } from "./lib/api.ts";
 import { connectStellarWallet, shortAddress, type ConnectedWallet } from "./lib/wallet.ts";
 
-type Tab = "overview" | "vaults" | "playground" | "settlements";
+type Tab = "overview" | "vaults" | "providers" | "playground" | "settlements";
 
 const DEFAULT_WALLET = "GCONSUMERFLUX402DEMOACCOUNTXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX";
 
@@ -62,6 +63,7 @@ export default function App() {
   const navItems: { id: Tab; label: string; icon: typeof Activity }[] = [
     { id: "overview", label: "Overview", icon: Activity },
     { id: "vaults", label: "Metered Vaults", icon: VaultIcon },
+    { id: "providers", label: "Providers", icon: Server },
     { id: "playground", label: "402 AI Playground", icon: Terminal },
     { id: "settlements", label: "Settlements & Events", icon: Layers },
   ];
@@ -105,14 +107,14 @@ export default function App() {
           </div>
         </div>
 
-        <nav className="mx-auto flex max-w-7xl gap-1 px-6">
+        <nav className="mx-auto flex max-w-7xl gap-1 overflow-x-auto px-6">
           {navItems.map(({ id, label, icon: Icon }) => {
             const active = tab === id;
             return (
               <button
                 key={id}
                 onClick={() => setTab(id)}
-                className={`inline-flex items-center gap-2 border-b-2 px-4 py-2.5 text-sm font-medium transition ${
+                className={`inline-flex items-center gap-2 whitespace-nowrap border-b-2 px-4 py-2.5 text-sm font-medium transition ${
                   active
                     ? "border-emerald-400 text-emerald-400"
                     : "border-transparent text-slate-400 hover:text-slate-200"
@@ -144,6 +146,16 @@ export default function App() {
         {tab === "vaults" && (
           <VaultManager
             vaults={vaults}
+            providers={providers}
+            walletAddress={activeAddress}
+            walletSource={wallet?.source ?? "demo"}
+            sorobanMode={stats?.indexer.mode ?? "sandbox"}
+            onChanged={refreshAll}
+          />
+        )}
+
+        {tab === "providers" && (
+          <ProviderOnboarding
             providers={providers}
             walletAddress={activeAddress}
             onChanged={refreshAll}

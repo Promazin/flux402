@@ -1,4 +1,4 @@
-import { buildOpenVaultTx } from "@flux402/sdk/soroban";
+import { buildOpenVaultTx, submitSignedTx } from "@flux402/sdk/soroban";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import type { AppConfig } from "../config.js";
@@ -110,6 +110,19 @@ export function registerDashboardRoutes(
       maxSpend: parsed.data.maxSpend,
     });
     return { xdr: prepared.xdr, networkPassphrase: config.networkPassphrase };
+  });
+
+  app.post("/api/tx/submit", async (request, reply) => {
+    const body = request.body as { signedXdr?: string } | undefined;
+    if (!body?.signedXdr) {
+      return reply.code(400).send({ error: "Provide { signedXdr: string }" });
+    }
+    const result = await submitSignedTx({
+      rpcUrl: config.sorobanRpcUrl,
+      networkPassphrase: config.networkPassphrase,
+      signedXdr: body.signedXdr,
+    });
+    return result;
   });
 
   app.get("/api/vaults", async () => ({

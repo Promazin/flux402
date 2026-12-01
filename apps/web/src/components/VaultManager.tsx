@@ -2,11 +2,14 @@ import { generateAgentKeypair } from "@flux402/sdk";
 import { KeyRound, Lock, Plus, RefreshCw } from "lucide-react";
 import { useState } from "react";
 import { api, formatUsdc, type Provider, type Vault } from "../lib/api.ts";
+import { signSorobanTransaction } from "../lib/wallet.ts";
 
 interface VaultManagerProps {
   vaults: Vault[];
   providers: Provider[];
   walletAddress: string;
+  walletSource: "freighter" | "demo";
+  sorobanMode: "soroban-rpc" | "sandbox";
   onChanged: () => Promise<void>;
 }
 
@@ -14,6 +17,8 @@ export function VaultManager({
   vaults,
   providers,
   walletAddress,
+  walletSource,
+  sorobanMode,
   onChanged,
 }: VaultManagerProps) {
   const [providerId, setProviderId] = useState<number>(providers[0]?.id ?? 1);
@@ -21,8 +26,12 @@ export function VaultManager({
   const [maxSpendUsdc, setMaxSpendUsdc] = useState("0.05");
   const [signerPubkey, setSignerPubkey] = useState("");
   const [generatedPrivkey, setGeneratedPrivkey] = useState<string | null>(null);
+  const [signOnChain, setSignOnChain] = useState(false);
+  const [txHash, setTxHash] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
+
+  const canSignOnChain = walletSource === "freighter" && sorobanMode === "soroban-rpc";
 
   const handleGenerateKey = async () => {
     const kp = await generateAgentKeypair();
@@ -34,6 +43,7 @@ export function VaultManager({
     e.preventDefault();
     setBusy(true);
     setMsg(null);
+    setTxHash(null);
     try {
       let pub = signerPubkey.trim();
       if (!pub) {
@@ -45,6 +55,19 @@ export function VaultManager({
       const deposited = String(Math.round(Number(depositUsdc) * 10_000_000));
       const maxSpend = String(Math.round(Number(maxSpendUsdc) * 10_000_000));
 
+      if (signOnChain && canSignOnChain) {
+        const prep = await api.prepareOpenVaultTx({
+          consumer: walletAddress,
+          providerId,
+          signerPubkey: pub,
+          deposited,
+          maxSpend,
+        });
+        const signedXdr = await signSorobanTransaction(prep.xdr, prep.networkPassphrase);
+        const submitted = await api.submitSignedTx(signedXdr);
+        setTxHash(submitted.hash);
+      }
+
       await api.createVault({
         consumer: walletAddress,
         providerId,
@@ -53,7 +76,11 @@ export function VaultManager({
         maxSpend,
       });
       await onChanged();
-      setMsg("Metered vault opened.");
+      setMsg(
+        signOnChain && canSignOnChain
+          ? "Metered vault opened on Stellar Testnet & registered locally."
+          : "Metered vault opened.",
+      );
     } catch (err) {
       setMsg(err instanceof Error ? err.message : "Failed to open vault");
     } finally {
@@ -64,7 +91,7 @@ export function VaultManager({
   const handleTopUp = async (id: number) => {
     setBusy(true);
     try {
-      await api.topUpVault(id, "100000"); // +0.01 USDC
+      await api.topUpVault(id, "100000");
       await onChanged();
     } finally {
       setBusy(false);
@@ -89,7 +116,7 @@ export function VaultManager({
       >
         <h2 className="text-base font-semibold text-white">Open Metered Vault</h2>
         <p className="text-xs text-slate-400">
-          Lock USDC with an explicit spend cap and bind an AI agent Ed25519 signing key.
+          Lock tokens with an explicit spend cap and bind an AI agent Ed25519 signing key.
         </p>
 
         <div>
@@ -160,6 +187,18 @@ export function VaultManager({
           )}
         </div>
 
+        {canSignOnChain && (
+          <label className="flex items-center gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-300">
+            <input
+              type="checkbox"
+              checked={signOnChain}
+              onChange={(e) => setSignOnChain(e.target.checked)}
+              className="accent-emerald-500"
+            />
+            Sign &amp; submit on Stellar Testnet (Freighter)
+          </label>
+        )}
+
         <button
           type="submit"
           disabled={busy}
@@ -170,6 +209,16 @@ export function VaultManager({
         </button>
 
         {msg && <p className="text-xs text-emerald-300">{msg}</p>}
+        {txHash && (
+          <a
+            href={`https://stellar.expert/explorer/testnet/tx/${txHash}`}
+            target="_blank"
+            rel="noreferrer"
+            className="block break-all text-xs text-sky-400 underline"
+          >
+            Testnet Tx: {txHash}
+          </a>
+        )}
       </form>
 
       <div className="space-y-4 lg:col-span-2">

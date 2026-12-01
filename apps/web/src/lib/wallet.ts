@@ -7,6 +7,10 @@ interface FreighterApi {
   isConnected?: () => Promise<boolean>;
   requestAccess?: () => Promise<{ address?: string } | string>;
   getAddress?: () => Promise<{ address?: string } | string>;
+  signTransaction?: (
+    xdr: string,
+    opts?: { networkPassphrase?: string },
+  ) => Promise<{ signedTxXdr?: string } | string>;
 }
 
 const DEMO_ADDRESS =
@@ -26,6 +30,22 @@ export async function connectStellarWallet(): Promise<ConnectedWallet> {
     }
   }
   return { address: DEMO_ADDRESS, source: "demo" };
+}
+
+export async function signSorobanTransaction(
+  xdr: string,
+  networkPassphrase: string,
+): Promise<string> {
+  const w = window as unknown as { freighterApi?: FreighterApi };
+  if (!w.freighterApi?.signTransaction) {
+    throw new Error("Freighter extension not available for transaction signing");
+  }
+  const res = await w.freighterApi.signTransaction(xdr, { networkPassphrase });
+  const signed = typeof res === "string" ? res : res?.signedTxXdr;
+  if (!signed) {
+    throw new Error("Freighter did not return a signed XDR");
+  }
+  return signed;
 }
 
 export function shortAddress(addr: string): string {
