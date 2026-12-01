@@ -19,6 +19,8 @@ jobs:
       - name: Run contract unit tests
         run: cargo test
       - name: Build release WASM contracts
+        env:
+          SOROBAN_SDK_BUILD_SYSTEM_SUPPORTS_SPEC_SHAKING_V2: "1"
         run: cargo build --release --target wasm32v1-none
 
   typescript:
@@ -27,12 +29,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
-        with:
-          version: 10
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
           cache: "pnpm"
       - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @flux402/sdk build
       - run: pnpm -r test
       - run: pnpm -r build
