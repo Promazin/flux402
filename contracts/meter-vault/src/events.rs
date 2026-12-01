@@ -1,4 +1,53 @@
-use soroban_sdk::{symbol_short, Address, Env};
+use soroban_sdk::{contractevent, Address, Env};
+
+#[contractevent(topics = ["vault", "open"])]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VaultOpened {
+    #[topic]
+    pub vault_id: u64,
+    pub consumer: Address,
+    pub provider: Address,
+    pub deposit: i128,
+    pub max_spend: i128,
+}
+
+#[contractevent(topics = ["vault", "topup"])]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VaultToppedUp {
+    #[topic]
+    pub vault_id: u64,
+    pub amount: i128,
+    pub new_deposited: i128,
+}
+
+#[contractevent(topics = ["vault", "settle"])]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VoucherSettled {
+    #[topic]
+    pub vault_id: u64,
+    pub provider: Address,
+    pub nonce: u64,
+    pub delta: i128,
+    pub fee: i128,
+    pub cumulative_settled: i128,
+}
+
+#[contractevent(topics = ["vault", "closing"])]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CloseRequested {
+    #[topic]
+    pub vault_id: u64,
+    pub unlock_time: u64,
+}
+
+#[contractevent(topics = ["vault", "closed"])]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VaultClosed {
+    #[topic]
+    pub vault_id: u64,
+    pub refunded: i128,
+    pub total_settled: i128,
+}
 
 pub fn emit_vault_opened(
     env: &Env,
@@ -8,17 +57,23 @@ pub fn emit_vault_opened(
     deposit: i128,
     max_spend: i128,
 ) {
-    env.events().publish(
-        (symbol_short!("vault"), symbol_short!("open"), vault_id),
-        (consumer.clone(), provider.clone(), deposit, max_spend),
-    );
+    VaultOpened {
+        vault_id,
+        consumer: consumer.clone(),
+        provider: provider.clone(),
+        deposit,
+        max_spend,
+    }
+    .publish(env);
 }
 
 pub fn emit_vault_topped_up(env: &Env, vault_id: u64, amount: i128, new_deposited: i128) {
-    env.events().publish(
-        (symbol_short!("vault"), symbol_short!("topup"), vault_id),
-        (amount, new_deposited),
-    );
+    VaultToppedUp {
+        vault_id,
+        amount,
+        new_deposited,
+    }
+    .publish(env);
 }
 
 pub fn emit_voucher_settled(
@@ -30,22 +85,30 @@ pub fn emit_voucher_settled(
     fee: i128,
     cumulative_settled: i128,
 ) {
-    env.events().publish(
-        (symbol_short!("vault"), symbol_short!("settle"), vault_id),
-        (provider.clone(), nonce, delta, fee, cumulative_settled),
-    );
+    VoucherSettled {
+        vault_id,
+        provider: provider.clone(),
+        nonce,
+        delta,
+        fee,
+        cumulative_settled,
+    }
+    .publish(env);
 }
 
 pub fn emit_close_requested(env: &Env, vault_id: u64, unlock_time: u64) {
-    env.events().publish(
-        (symbol_short!("vault"), symbol_short!("closing"), vault_id),
+    CloseRequested {
+        vault_id,
         unlock_time,
-    );
+    }
+    .publish(env);
 }
 
 pub fn emit_vault_closed(env: &Env, vault_id: u64, refunded: i128, total_settled: i128) {
-    env.events().publish(
-        (symbol_short!("vault"), symbol_short!("closed"), vault_id),
-        (refunded, total_settled),
-    );
+    VaultClosed {
+        vault_id,
+        refunded,
+        total_settled,
+    }
+    .publish(env);
 }

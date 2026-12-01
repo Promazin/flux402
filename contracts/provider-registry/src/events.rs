@@ -1,4 +1,32 @@
-use soroban_sdk::{symbol_short, Address, Env, String};
+use soroban_sdk::{contractevent, Address, Env, String};
+
+#[contractevent(topics = ["reg", "new"])]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProviderRegistered {
+    #[topic]
+    pub provider_id: u64,
+    pub owner: Address,
+    pub payout: Address,
+    pub price_per_unit: i128,
+}
+
+#[contractevent(topics = ["reg", "upd"])]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProviderUpdated {
+    #[topic]
+    pub provider_id: u64,
+    pub payout: Address,
+    pub metadata_uri: String,
+    pub price_per_unit: i128,
+}
+
+#[contractevent(topics = ["reg", "status"])]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProviderStatusChanged {
+    #[topic]
+    pub provider_id: u64,
+    pub active: bool,
+}
 
 pub fn emit_provider_registered(
     env: &Env,
@@ -7,10 +35,13 @@ pub fn emit_provider_registered(
     payout: &Address,
     price_per_unit: i128,
 ) {
-    env.events().publish(
-        (symbol_short!("reg"), symbol_short!("new"), provider_id),
-        (owner.clone(), payout.clone(), price_per_unit),
-    );
+    ProviderRegistered {
+        provider_id,
+        owner: owner.clone(),
+        payout: payout.clone(),
+        price_per_unit,
+    }
+    .publish(env);
 }
 
 pub fn emit_provider_updated(
@@ -20,15 +51,19 @@ pub fn emit_provider_updated(
     metadata_uri: &String,
     price_per_unit: i128,
 ) {
-    env.events().publish(
-        (symbol_short!("reg"), symbol_short!("upd"), provider_id),
-        (payout.clone(), metadata_uri.clone(), price_per_unit),
-    );
+    ProviderUpdated {
+        provider_id,
+        payout: payout.clone(),
+        metadata_uri: metadata_uri.clone(),
+        price_per_unit,
+    }
+    .publish(env);
 }
 
 pub fn emit_provider_status(env: &Env, provider_id: u64, active: bool) {
-    env.events().publish(
-        (symbol_short!("reg"), symbol_short!("status"), provider_id),
+    ProviderStatusChanged {
+        provider_id,
         active,
-    );
+    }
+    .publish(env);
 }
