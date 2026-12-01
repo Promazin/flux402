@@ -1,20 +1,47 @@
 import { useCallback, useEffect, useState } from "react";
 import { Activity, Layers, Terminal, Vault as VaultIcon, Wallet, Zap } from "lucide-react";
-import { api, type DashboardStats } from "./lib/api.ts";
+import { Overview } from "./components/Overview.tsx";
+import { Playground } from "./components/Playground.tsx";
+import { SettlementExplorer } from "./components/SettlementExplorer.tsx";
+import { VaultManager } from "./components/VaultManager.tsx";
+import {
+  api,
+  type ChainEvent,
+  type DashboardStats,
+  type Provider,
+  type Settlement,
+  type Vault,
+} from "./lib/api.ts";
 import { connectStellarWallet, shortAddress, type ConnectedWallet } from "./lib/wallet.ts";
 
 type Tab = "overview" | "vaults" | "playground" | "settlements";
+
+const DEFAULT_WALLET = "GCONSUMERFLUX402DEMOACCOUNTXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX";
 
 export default function App() {
   const [tab, setTab] = useState<Tab>("overview");
   const [wallet, setWallet] = useState<ConnectedWallet | null>(null);
   const [stats, setStats] = useState<DashboardStats | null>(null);
+  const [providers, setProviders] = useState<Provider[]>([]);
+  const [vaults, setVaults] = useState<Vault[]>([]);
+  const [settlements, setSettlements] = useState<Settlement[]>([]);
+  const [events, setEvents] = useState<ChainEvent[]>([]);
   const [error, setError] = useState<string | null>(null);
 
-  const refreshStats = useCallback(async () => {
+  const refreshAll = useCallback(async () => {
     try {
-      const data = await api.getStats();
-      setStats(data);
+      const [s, p, v, st, ev] = await Promise.all([
+        api.getStats(),
+        api.getProviders(),
+        api.getVaults(),
+        api.getSettlements(),
+        api.getEvents(),
+      ]);
+      setStats(s);
+      setProviders(p.providers);
+      setVaults(v.vaults);
+      setSettlements(st.settlements);
+      setEvents(ev.events);
       setError(null);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed to reach Flux402 API");
@@ -22,13 +49,15 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    void refreshStats();
-  }, [refreshStats]);
+    void refreshAll();
+  }, [refreshAll]);
 
   const handleConnect = async () => {
     const connected = await connectStellarWallet();
     setWallet(connected);
   };
+
+  const activeAddress = wallet?.address ?? DEFAULT_WALLET;
 
   const navItems: { id: Tab; label: string; icon: typeof Activity }[] = [
     { id: "overview", label: "Overview", icon: Activity },
@@ -103,9 +132,41 @@ export default function App() {
             API connection notice: {error}
           </div>
         )}
-        <div className="rounded-xl border border-slate-800 bg-slate-900/50 p-6 text-sm text-slate-300">
-          Active view: <strong className="text-white">{tab}</strong>
-        </div>
+
+        {tab === "overview" && (
+          <Overview
+            stats={stats}
+            providers={providers}
+            onGoPlayground={() => setTab("playground")}
+          />
+        )}
+
+        {tab === "vaults" && (
+          <VaultManager
+            vaults={vaults}
+            providers={providers}
+            walletAddress={activeAddress}
+            onChanged={refreshAll}
+          />
+        )}
+
+        {tab === "playground" && (
+          <Playground
+            providers={providers}
+            domainId={stats?.domainId ?? "ab".repeat(32)}
+            walletAddress={activeAddress}
+            onActivity={refreshAll}
+          />
+        )}
+
+        {tab === "settlements" && (
+          <SettlementExplorer
+            stats={stats}
+            settlements={settlements}
+            events={events}
+            onSettled={refreshAll}
+          />
+        )}
       </main>
     </div>
   );
