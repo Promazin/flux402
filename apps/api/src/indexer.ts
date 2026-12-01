@@ -1,3 +1,4 @@
+import { scValToNative, xdr } from "@stellar/stellar-sdk";
 import type { AppConfig } from "./config.js";
 import type { FluxStore } from "./db.js";
 
@@ -10,11 +11,54 @@ export interface IndexerStatus {
   lastError: string | null;
 }
 
-interface SorobanEvent {
+export interface RawSorobanEvent {
   ledger: number;
   contractId: string;
-  topic: string[];
-  value: unknown;
+  topic?: string[];
+  value?: unknown;
+}
+
+function tryDecodeScValBase64(item: unknown): unknown {
+  if (typeof item !== "string") return item;
+  try {
+    const scVal = xdr.ScVal.fromXDR(item, "base64");
+    return scValToNative(scVal);
+  } catch {
+    return item;
+  }
+}
+
+export function normalizeForJson(val: unknown): unknown {
+  if (typeof val === "bigint") return val.toString();
+  if (val instanceof Uint8Array) return Buffer.from(val).toString("hex");
+  if (Array.isArray(val)) return val.map(normalizeForJson);
+  if (val && typeof val === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(val)) {
+      out[k] = normalizeForJson(v);
+    }
+    return out;
+  }
+  return val;
+}
+
+export function decodeSorobanEvent(ev: RawSorobanEvent): {
+  ledger: number;
+  contractId: string;
+  eventType: string;
+  payload: unknown;
+} {
+  const decodedTopics = (ev.topic ?? []).map((t) =>
+    String(normalizeForJson(tryDecodeScValBase64(t))),
+  );
+  const decodedValue = normalizeForJson(tryDecodeScValBase64(ev.value));
+
+  return {
+    ledger: ev.ledger,
+    contractId: ev.contractId,
+    eventType: decodedTopics.join(":") || "contract_event",
+    payload: decodedValue,
+  };
 }
 
 export class SorobanIndexer {
@@ -32,7 +76,7 @@ export class SorobanIndexer {
     if (this.running) return;
     this.running = true;
     if (!this.config.vaultContractId) {
-      return; // Sandbox mode: no remote RPC polling needed
+      return;
     }
     this.timer = setInterval(() => {
       void this.pollOnce();
@@ -105,7 +149,7 @@ export class SorobanIndexer {
         throw new Error(`Soroban RPC HTTP ${res.status}`);
       }
       const json = (await res.json()) as {
-        result?: { events?: SorobanEvent[]; latestLedger?: number };
+        result?: { events?: RawSorobanEvent[]; latestLedger?: number };
         error?: { message?: string };
       };
       if (json.error) {
@@ -113,12 +157,13 @@ export class SorobanIndexer {
       }
 
       const events = json.result?.events ?? [];
-      for (const ev of events) {
+      for (const rawEv of events) {
+        const decoded = decodeSorobanEvent(rawEv);
         this.store.insertChainEvent({
-          ledger: ev.ledger,
-          contractId: ev.contractId,
-          eventType: ev.topic.join(":") || "contract_event",
-          payload: ev.value,
+          ledger: decoded.ledger,
+          contractId: decoded.contractId,
+          eventType: decoded.eventType,
+          payload: decoded.payload,
         });
       }
 
