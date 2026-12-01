@@ -24,6 +24,22 @@ export async function buildServer(
   const settler = new BatchSettler(store, indexer, config);
 
   const app = Fastify({ logger: false });
+  const rateHits = new Map<string, { count: number; resetAt: number }>();
+
+  app.addHook("onRequest", async (request, reply) => {
+    if (config.rateLimitMax <= 0) return;
+    const ip = request.ip || "local";
+    const now = Date.now();
+    const entry = rateHits.get(ip);
+    if (!entry || now > entry.resetAt) {
+      rateHits.set(ip, { count: 1, resetAt: now + 60_000 });
+      return;
+    }
+    entry.count++;
+    if (entry.count > config.rateLimitMax) {
+      return reply.code(429).send({ error: "Rate limit exceeded" });
+    }
+  });
   await app.register(cors, {
     origin: true,
     exposedHeaders: [

@@ -90,4 +90,37 @@ export function registerMeteredRoutes(
       };
     },
   );
+
+  app.all(
+    "/v1/proxy/:providerId",
+    { preHandler: guard },
+    async (request, reply) => {
+      const { providerId } = request.params as { providerId: string };
+      const provider = store.getProviderById(Number(providerId));
+      if (!provider) {
+        return reply.code(404).send({ error: "Provider not found" });
+      }
+      if (!provider.upstream_url) {
+        return {
+          proxied: false,
+          mode: "sandbox-echo",
+          providerId: provider.id,
+          providerName: provider.name,
+          method: request.method,
+          body: request.body ?? null,
+        };
+      }
+
+      const upstreamRes = await fetch(provider.upstream_url, {
+        method: request.method,
+        headers: { "content-type": "application/json" },
+        body:
+          request.method === "GET" || request.method === "HEAD"
+            ? undefined
+            : JSON.stringify(request.body ?? {}),
+      });
+      const text = await upstreamRes.text();
+      return reply.code(upstreamRes.status).send(text);
+    },
+  );
 }

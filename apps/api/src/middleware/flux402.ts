@@ -13,7 +13,10 @@ export function createFlux402Middleware(store: FluxStore, config: AppConfig) {
     reply: FastifyReply,
   ): Promise<void> {
     const endpoint = request.url.split("?")[0];
-    const provider = store.getProviderByEndpoint(endpoint);
+    const params = request.params as { providerId?: string } | undefined;
+    const provider = params?.providerId
+      ? store.getProviderById(Number(params.providerId))
+      : store.getProviderByEndpoint(endpoint);
     if (!provider || !provider.active) {
       return reply.code(404).send({ error: "Metered provider not found or inactive" });
     }

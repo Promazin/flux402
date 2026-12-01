@@ -1,9 +1,28 @@
+import { buildOpenVaultTx } from "@flux402/sdk/soroban";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import type { AppConfig } from "../config.js";
 import type { FluxStore } from "../db.js";
 import type { SorobanIndexer } from "../indexer.js";
 import type { BatchSettler } from "../settler.js";
+
+const CreateProviderSchema = z.object({
+  name: z.string().min(2).max(80),
+  description: z.string().min(2).max(280),
+  owner: z.string().min(4),
+  payout: z.string().min(4),
+  endpointBase: z.string().min(2).startsWith("/"),
+  upstreamUrl: z.string().url().optional().or(z.literal("")),
+  pricePerCall: z.string().regex(/^\d+$/),
+});
+
+const PrepareOpenVaultSchema = z.object({
+  consumer: z.string().min(10),
+  providerId: z.number().int().positive(),
+  signerPubkey: z.string().regex(/^[0-9a-fA-F]{64}$/),
+  deposited: z.string().regex(/^\d+$/),
+  maxSpend: z.string().regex(/^\d+$/),
+});
 
 const CreateVaultSchema = z.object({
   consumer: z.string().min(4),
@@ -35,12 +54,63 @@ export function registerDashboardRoutes(
   app.get("/api/stats", async () => ({
     ...store.getStats(),
     domainId: config.domainId,
+    networkPassphrase: config.networkPassphrase,
     indexer: indexer.getStatus(),
   }));
 
   app.get("/api/providers", async () => ({
     providers: store.listProviders(),
   }));
+
+  app.post("/api/providers", async (request, reply) => {
+    const parsed = CreateProviderSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: parsed.error.flatten() });
+    }
+    try {
+      const provider = store.createProvider(parsed.data);
+      return reply.code(201).send({ provider });
+    } catch (err) {
+      return reply.code(409).send({
+        error: err instanceof Error ? err.message : "Failed to create provider",
+      });
+    }
+  });
+
+  app.patch("/api/providers/:id/status", async (request, reply) => {
+    const id = Number((request.params as { id: string }).id);
+    const body = request.body as { active?: boolean } | undefined;
+    if (typeof body?.active !== "boolean") {
+      return reply.code(400).send({ error: "Provide { active: boolean }" });
+    }
+    const updated = store.setProviderStatus(id, body.active);
+    if (!updated) return reply.code(404).send({ error: "Provider not found" });
+    return { provider: updated };
+  });
+
+  app.post("/api/tx/prepare-open-vault", async (request, reply) => {
+    if (!config.vaultContractId) {
+      return reply.code(400).send({ error: "VAULT_CONTRACT_ID is not configured" });
+    }
+    const parsed = PrepareOpenVaultSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: parsed.error.flatten() });
+    }
+    const provider = store.getProviderById(parsed.data.providerId);
+    if (!provider) return reply.code(404).send({ error: "Provider not found" });
+
+    const prepared = await buildOpenVaultTx({
+      rpcUrl: config.sorobanRpcUrl,
+      networkPassphrase: config.networkPassphrase,
+      vaultContractId: config.vaultContractId,
+      consumer: parsed.data.consumer,
+      provider: provider.payout,
+      signerPubkeyHex: parsed.data.signerPubkey,
+      deposit: parsed.data.deposited,
+      maxSpend: parsed.data.maxSpend,
+    });
+    return { xdr: prepared.xdr, networkPassphrase: config.networkPassphrase };
+  });
 
   app.get("/api/vaults", async () => ({
     vaults: store.listVaults(),

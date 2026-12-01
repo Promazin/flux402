@@ -7,6 +7,7 @@ export interface ProviderRow {
   name: string;
   description: string;
   endpoint_base: string;
+  upstream_url: string;
   price_per_call: string;
   active: number;
   created_at: number;
@@ -84,6 +85,7 @@ export class FluxStore {
         name TEXT NOT NULL,
         description TEXT NOT NULL,
         endpoint_base TEXT NOT NULL UNIQUE,
+        upstream_url TEXT NOT NULL DEFAULT '',
         price_per_call TEXT NOT NULL,
         active INTEGER NOT NULL DEFAULT 1,
         created_at INTEGER NOT NULL
@@ -204,6 +206,42 @@ export class FluxStore {
     return this.db
       .prepare("SELECT * FROM providers WHERE endpoint_base = ?")
       .get(endpointBase) as unknown as ProviderRow | undefined;
+  }
+
+  createProvider(input: {
+    owner: string;
+    payout: string;
+    name: string;
+    description: string;
+    endpointBase: string;
+    upstreamUrl?: string;
+    pricePerCall: string;
+  }): ProviderRow {
+    const now = Math.floor(Date.now() / 1000);
+    const res = this.db
+      .prepare(
+        `INSERT INTO providers
+         (owner, payout, name, description, endpoint_base, upstream_url, price_per_call, active, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)`,
+      )
+      .run(
+        input.owner,
+        input.payout,
+        input.name,
+        input.description,
+        input.endpointBase,
+        input.upstreamUrl ?? "",
+        input.pricePerCall,
+        now,
+      );
+    return this.getProviderById(Number(res.lastInsertRowid))!;
+  }
+
+  setProviderStatus(id: number, active: boolean): ProviderRow | undefined {
+    this.db
+      .prepare("UPDATE providers SET active = ? WHERE id = ?")
+      .run(active ? 1 : 0, id);
+    return this.getProviderById(id);
   }
 
   listVaults(): VaultRow[] {
