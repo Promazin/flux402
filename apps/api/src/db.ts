@@ -1,0 +1,408 @@
+import { DatabaseSync } from "node:sqlite";
+
+export interface ProviderRow {
+  id: number;
+  owner: string;
+  payout: string;
+  name: string;
+  description: string;
+  endpoint_base: string;
+  price_per_call: string;
+  active: number;
+  created_at: number;
+}
+
+export interface VaultRow {
+  id: number;
+  consumer: string;
+  provider_id: number;
+  provider_address: string;
+  signer_pubkey: string;
+  deposited: string;
+  settled: string;
+  pending_cumulative: string;
+  max_spend: string;
+  last_nonce: number;
+  settled_nonce: number;
+  status: "Active" | "Closing" | "Closed";
+  unlock_time: number;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface VoucherRow {
+  id: number;
+  vault_id: number;
+  cumulative_amount: string;
+  delta_amount: string;
+  nonce: number;
+  expires_at: number;
+  signature: string;
+  endpoint: string;
+  settled_tx_hash: string | null;
+  created_at: number;
+}
+
+export interface SettlementRow {
+  id: number;
+  provider_address: string;
+  tx_hash: string;
+  voucher_count: number;
+  total_delta: string;
+  fee_amount: string;
+  mode: "soroban" | "sandbox";
+  created_at: number;
+}
+
+export interface ChainEventRow {
+  id: number;
+  ledger: number;
+  contract_id: string;
+  event_type: string;
+  payload_json: string;
+  created_at: number;
+}
+
+export class FluxStore {
+  public readonly db: DatabaseSync;
+
+  constructor(dbPath: string) {
+    this.db = new DatabaseSync(dbPath);
+    if (dbPath !== ":memory:") {
+      this.db.exec("PRAGMA journal_mode = WAL;");
+    }
+    this.migrate();
+    this.seedProviders();
+  }
+
+  private migrate(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS providers (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        owner TEXT NOT NULL,
+        payout TEXT NOT NULL,
+        name TEXT NOT NULL,
+        description TEXT NOT NULL,
+        endpoint_base TEXT NOT NULL UNIQUE,
+        price_per_call TEXT NOT NULL,
+        active INTEGER NOT NULL DEFAULT 1,
+        created_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS vaults (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        consumer TEXT NOT NULL,
+        provider_id INTEGER NOT NULL,
+        provider_address TEXT NOT NULL,
+        signer_pubkey TEXT NOT NULL,
+        deposited TEXT NOT NULL,
+        settled TEXT NOT NULL DEFAULT '0',
+        pending_cumulative TEXT NOT NULL DEFAULT '0',
+        max_spend TEXT NOT NULL,
+        last_nonce INTEGER NOT NULL DEFAULT 0,
+        settled_nonce INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'Active',
+        unlock_time INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS vouchers (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        vault_id INTEGER NOT NULL,
+        cumulative_amount TEXT NOT NULL,
+        delta_amount TEXT NOT NULL,
+        nonce INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL,
+        signature TEXT NOT NULL,
+        endpoint TEXT NOT NULL,
+        settled_tx_hash TEXT,
+        created_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS settlements (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        provider_address TEXT NOT NULL,
+        tx_hash TEXT NOT NULL,
+        voucher_count INTEGER NOT NULL,
+        total_delta TEXT NOT NULL,
+        fee_amount TEXT NOT NULL,
+        mode TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS chain_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ledger INTEGER NOT NULL,
+        contract_id TEXT NOT NULL,
+        event_type TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS indexer_state (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
+    `);
+  }
+
+  private seedProviders(): void {
+    const countRow = this.db
+      .prepare("SELECT COUNT(*) as cnt FROM providers")
+      .get() as { cnt: number };
+    if (countRow.cnt > 0) return;
+
+    const now = Math.floor(Date.now() / 1000);
+    const insert = this.db.prepare(`
+      INSERT INTO providers (owner, payout, name, description, endpoint_base, price_per_call, active, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, 1, ?)
+    `);
+
+    insert.run(
+      "GBPROVIDER1FLUX402SUMMARIZERXXXXXXXXXXXXXXXXXXXXXXXXXXXX",
+      "GBPROVIDER1FLUX402SUMMARIZERXXXXXXXXXXXXXXXXXXXXXXXXXXXX",
+      "Stellar AI Summarizer",
+      "Pay-per-call LLM text distillation & key-point extraction for autonomous agents.",
+      "/v1/metered/summarize",
+      "5000", // 0.0005 USDC
+      now,
+    );
+    insert.run(
+      "GBPROVIDER2FLUX402ORACLEXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX",
+      "GBPROVIDER2FLUX402ORACLEXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX",
+      "Live FX & Liquidity Oracle",
+      "Sub-cent real-time XLM/USDC/EURC spot quotes and Soroban pool depth.",
+      "/v1/metered/oracle",
+      "2000", // 0.0002 USDC
+      now,
+    );
+    insert.run(
+      "GBPROVIDER3FLUX402SENTIMENTXXXXXXXXXXXXXXXXXXXXXXXXXXXXX",
+      "GBPROVIDER3FLUX402SENTIMENTXXXXXXXXXXXXXXXXXXXXXXXXXXXXX",
+      "Market Sentiment Classifier",
+      "Low-latency financial sentiment & risk signal scoring per API call.",
+      "/v1/metered/sentiment",
+      "3000", // 0.0003 USDC
+      now,
+    );
+  }
+
+  listProviders(): ProviderRow[] {
+    return this.db
+      .prepare("SELECT * FROM providers ORDER BY id ASC")
+      .all() as unknown as ProviderRow[];
+  }
+
+  getProviderById(id: number): ProviderRow | undefined {
+    return this.db
+      .prepare("SELECT * FROM providers WHERE id = ?")
+      .get(id) as unknown as ProviderRow | undefined;
+  }
+
+  getProviderByEndpoint(endpointBase: string): ProviderRow | undefined {
+    return this.db
+      .prepare("SELECT * FROM providers WHERE endpoint_base = ?")
+      .get(endpointBase) as unknown as ProviderRow | undefined;
+  }
+
+  listVaults(): VaultRow[] {
+    return this.db
+      .prepare("SELECT * FROM vaults ORDER BY id DESC")
+      .all() as unknown as VaultRow[];
+  }
+
+  getVault(id: number): VaultRow | undefined {
+    return this.db
+      .prepare("SELECT * FROM vaults WHERE id = ?")
+      .get(id) as unknown as VaultRow | undefined;
+  }
+
+  createVault(input: {
+    consumer: string;
+    providerId: number;
+    providerAddress: string;
+    signerPubkey: string;
+    deposited: string;
+    maxSpend: string;
+  }): VaultRow {
+    const now = Math.floor(Date.now() / 1000);
+    const res = this.db
+      .prepare(
+        `INSERT INTO vaults
+         (consumer, provider_id, provider_address, signer_pubkey, deposited, settled, pending_cumulative, max_spend, last_nonce, settled_nonce, status, unlock_time, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, '0', '0', ?, 0, 0, 'Active', 0, ?, ?)`,
+      )
+      .run(
+        input.consumer,
+        input.providerId,
+        input.providerAddress,
+        input.signerPubkey,
+        input.deposited,
+        input.maxSpend,
+        now,
+        now,
+      );
+    return this.getVault(Number(res.lastInsertRowid))!;
+  }
+
+  topUpVault(id: number, addAmount: bigint): VaultRow {
+    const vault = this.getVault(id);
+    if (!vault) throw new Error("Vault not found");
+    const nextDeposited = (BigInt(vault.deposited) + addAmount).toString();
+    const now = Math.floor(Date.now() / 1000);
+    this.db
+      .prepare("UPDATE vaults SET deposited = ?, updated_at = ? WHERE id = ?")
+      .run(nextDeposited, now, id);
+    return this.getVault(id)!;
+  }
+
+  requestCloseVault(id: number, gracePeriodSecs: number): VaultRow {
+    const now = Math.floor(Date.now() / 1000);
+    const unlock = now + gracePeriodSecs;
+    this.db
+      .prepare(
+        "UPDATE vaults SET status = 'Closing', unlock_time = ?, updated_at = ? WHERE id = ?",
+      )
+      .run(unlock, now, id);
+    return this.getVault(id)!;
+  }
+
+  recordAcceptedVoucher(input: {
+    vaultId: number;
+    cumulativeAmount: string;
+    deltaAmount: string;
+    nonce: number;
+    expiresAt: number;
+    signature: string;
+    endpoint: string;
+  }): VoucherRow {
+    const now = Math.floor(Date.now() / 1000);
+    this.db
+      .prepare(
+        "UPDATE vaults SET pending_cumulative = ?, last_nonce = ?, updated_at = ? WHERE id = ?",
+      )
+      .run(input.cumulativeAmount, input.nonce, now, input.vaultId);
+
+    const res = this.db
+      .prepare(
+        `INSERT INTO vouchers
+         (vault_id, cumulative_amount, delta_amount, nonce, expires_at, signature, endpoint, settled_tx_hash, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?)`,
+      )
+      .run(
+        input.vaultId,
+        input.cumulativeAmount,
+        input.deltaAmount,
+        input.nonce,
+        input.expiresAt,
+        input.signature,
+        input.endpoint,
+        now,
+      );
+
+    return this.db
+      .prepare("SELECT * FROM vouchers WHERE id = ?")
+      .get(Number(res.lastInsertRowid)) as unknown as VoucherRow;
+  }
+
+  listVouchers(limit = 50): VoucherRow[] {
+    return this.db
+      .prepare("SELECT * FROM vouchers ORDER BY id DESC LIMIT ?")
+      .all(limit) as unknown as VoucherRow[];
+  }
+
+  listSettlements(limit = 50): SettlementRow[] {
+    return this.db
+      .prepare("SELECT * FROM settlements ORDER BY id DESC LIMIT ?")
+      .all(limit) as unknown as SettlementRow[];
+  }
+
+  listEvents(limit = 50): ChainEventRow[] {
+    return this.db
+      .prepare("SELECT * FROM chain_events ORDER BY id DESC LIMIT ?")
+      .all(limit) as unknown as ChainEventRow[];
+  }
+
+  insertChainEvent(input: {
+    ledger: number;
+    contractId: string;
+    eventType: string;
+    payload: unknown;
+  }): ChainEventRow {
+    const now = Math.floor(Date.now() / 1000);
+    const res = this.db
+      .prepare(
+        "INSERT INTO chain_events (ledger, contract_id, event_type, payload_json, created_at) VALUES (?, ?, ?, ?, ?)",
+      )
+      .run(
+        input.ledger,
+        input.contractId,
+        input.eventType,
+        JSON.stringify(input.payload),
+        now,
+      );
+    return this.db
+      .prepare("SELECT * FROM chain_events WHERE id = ?")
+      .get(Number(res.lastInsertRowid)) as unknown as ChainEventRow;
+  }
+
+  getIndexerCursor(key: string): string | null {
+    const row = this.db
+      .prepare("SELECT value FROM indexer_state WHERE key = ?")
+      .get(key) as { value: string } | undefined;
+    return row?.value ?? null;
+  }
+
+  setIndexerCursor(key: string, value: string): void {
+    this.db
+      .prepare(
+        "INSERT INTO indexer_state (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+      )
+      .run(key, value);
+  }
+
+  getStats() {
+    const vaults = this.listVaults();
+    const vouchers = this.db
+      .prepare("SELECT COUNT(*) as total, SUM(CASE WHEN settled_tx_hash IS NULL THEN 1 ELSE 0 END) as pending FROM vouchers")
+      .get() as { total: number; pending: number | null };
+    const settlements = this.db
+      .prepare("SELECT COUNT(*) as batches FROM settlements")
+      .get() as { batches: number };
+
+    let totalDeposited = 0n;
+    let totalSettled = 0n;
+    let totalPending = 0n;
+    let activeVaults = 0;
+
+    for (const v of vaults) {
+      totalDeposited += BigInt(v.deposited);
+      totalSettled += BigInt(v.settled);
+      const pending = BigInt(v.pending_cumulative) - BigInt(v.settled);
+      if (pending > 0n) totalPending += pending;
+      if (v.status === "Active") activeVaults++;
+    }
+
+    const totalCalls = vouchers.total ?? 0;
+    const batches = settlements.batches ?? 0;
+    const compressionRatio =
+      batches > 0 ? Number((totalCalls / batches).toFixed(2)) : totalCalls > 0 ? totalCalls : 1;
+
+    return {
+      activeVaults,
+      totalVaults: vaults.length,
+      totalCalls,
+      pendingVouchers: vouchers.pending ?? 0,
+      settlementBatches: batches,
+      compressionRatio,
+      totalDepositedStroops: totalDeposited.toString(),
+      totalSettledStroops: totalSettled.toString(),
+      totalPendingStroops: totalPending.toString(),
+    };
+  }
+
+  close(): void {
+    this.db.close();
+  }
+}
