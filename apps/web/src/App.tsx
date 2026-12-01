@@ -1,0 +1,112 @@
+import { useCallback, useEffect, useState } from "react";
+import { Activity, Layers, Terminal, Vault as VaultIcon, Wallet, Zap } from "lucide-react";
+import { api, type DashboardStats } from "./lib/api.ts";
+import { connectStellarWallet, shortAddress, type ConnectedWallet } from "./lib/wallet.ts";
+
+type Tab = "overview" | "vaults" | "playground" | "settlements";
+
+export default function App() {
+  const [tab, setTab] = useState<Tab>("overview");
+  const [wallet, setWallet] = useState<ConnectedWallet | null>(null);
+  const [stats, setStats] = useState<DashboardStats | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const refreshStats = useCallback(async () => {
+    try {
+      const data = await api.getStats();
+      setStats(data);
+      setError(null);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Failed to reach Flux402 API");
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshStats();
+  }, [refreshStats]);
+
+  const handleConnect = async () => {
+    const connected = await connectStellarWallet();
+    setWallet(connected);
+  };
+
+  const navItems: { id: Tab; label: string; icon: typeof Activity }[] = [
+    { id: "overview", label: "Overview", icon: Activity },
+    { id: "vaults", label: "Metered Vaults", icon: VaultIcon },
+    { id: "playground", label: "402 AI Playground", icon: Terminal },
+    { id: "settlements", label: "Settlements & Events", icon: Layers },
+  ];
+
+  return (
+    <div className="min-h-screen bg-slate-950 text-slate-100">
+      <header className="border-b border-slate-800/80 bg-slate-950/90 backdrop-blur">
+        <div className="mx-auto flex max-w-7xl items-center justify-between px-6 py-4">
+          <div className="flex items-center gap-3">
+            <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-emerald-500/15 text-emerald-400 ring-1 ring-emerald-500/30">
+              <Zap className="h-5 w-5" />
+            </div>
+            <div>
+              <div className="flex items-center gap-2">
+                <span className="text-lg font-semibold tracking-tight">Flux402</span>
+                <span className="rounded-full bg-emerald-500/10 px-2 py-0.5 text-xs font-medium text-emerald-400 ring-1 ring-emerald-500/20">
+                  Stellar / Soroban
+                </span>
+              </div>
+              <p className="text-xs text-slate-400">
+                Sub-cent HTTP 402 Pay-Per-Call &amp; AI Agent Settlement Rail
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-3">
+            {stats && (
+              <span className="hidden rounded-md border border-slate-800 bg-slate-900 px-2.5 py-1 text-xs text-slate-300 sm:inline-flex">
+                Mode: <strong className="ml-1 text-emerald-400">{stats.indexer.mode}</strong>
+              </span>
+            )}
+            <button
+              onClick={handleConnect}
+              className="inline-flex items-center gap-2 rounded-lg bg-slate-800 px-3.5 py-2 text-xs font-medium text-slate-100 ring-1 ring-slate-700 transition hover:bg-slate-700"
+            >
+              <Wallet className="h-4 w-4 text-emerald-400" />
+              {wallet
+                ? `${shortAddress(wallet.address)} (${wallet.source})`
+                : "Connect Stellar Wallet"}
+            </button>
+          </div>
+        </div>
+
+        <nav className="mx-auto flex max-w-7xl gap-1 px-6">
+          {navItems.map(({ id, label, icon: Icon }) => {
+            const active = tab === id;
+            return (
+              <button
+                key={id}
+                onClick={() => setTab(id)}
+                className={`inline-flex items-center gap-2 border-b-2 px-4 py-2.5 text-sm font-medium transition ${
+                  active
+                    ? "border-emerald-400 text-emerald-400"
+                    : "border-transparent text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                <Icon className="h-4 w-4" />
+                {label}
+              </button>
+            );
+          })}
+        </nav>
+      </header>
+
+      <main className="mx-auto max-w-7xl px-6 py-8">
+        {error && (
+          <div className="mb-6 rounded-lg border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-sm text-rose-300">
+            API connection notice: {error}
+          </div>
+        )}
+        <div className="rounded-xl border border-slate-800 bg-slate-900/50 p-6 text-sm text-slate-300">
+          Active view: <strong className="text-white">{tab}</strong>
+        </div>
+      </main>
+    </div>
+  );
+}
