@@ -10,6 +10,7 @@ export class Flux402Client {
   private readonly vaultId: bigint;
   private readonly domainId: string;
   private readonly privateKeyHex: string;
+  private readonly expectedProvider?: string;
   private readonly maxSpend?: bigint;
   private readonly ttlSeconds: number;
   private readonly fetchImpl: typeof fetch;
@@ -17,15 +18,17 @@ export class Flux402Client {
 
   private cumulativeAmount: bigint;
   private nonce: bigint;
+  private queue: Promise<void> = Promise.resolve();
 
   constructor(options: Flux402ClientOptions) {
     this.vaultId = BigInt(options.vaultId);
     this.domainId = options.domainId;
     this.privateKeyHex = options.privateKeyHex;
+    this.expectedProvider = options.expectedProvider;
     this.cumulativeAmount = BigInt(options.initialCumulativeAmount ?? 0);
     this.nonce = BigInt(options.initialNonce ?? 0);
     this.maxSpend = options.maxSpend !== undefined ? BigInt(options.maxSpend) : undefined;
-    this.ttlSeconds = options.ttlSeconds ?? 300;
+    this.ttlSeconds = options.ttlSeconds ?? 3600;
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
     this.onPayment = options.onPayment;
   }
@@ -35,6 +38,23 @@ export class Flux402Client {
       cumulativeAmount: this.cumulativeAmount,
       nonce: this.nonce,
     };
+  }
+
+  syncState(state: {
+    cumulativeAmount: bigint | number | string;
+    nonce: bigint | number | string;
+  }): void {
+    this.cumulativeAmount = BigInt(state.cumulativeAmount);
+    this.nonce = BigInt(state.nonce);
+  }
+
+  private withLock<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.queue.then(fn, fn);
+    this.queue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
   }
 
   async fetch(input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> {
@@ -48,50 +68,71 @@ export class Flux402Client {
       throw new Error("Received HTTP 402 without Flux402 payment headers");
     }
 
-    const nextAmount = this.cumulativeAmount + req.price;
-    if (this.maxSpend !== undefined && nextAmount > this.maxSpend) {
+    if (req.domainId.toLowerCase() !== this.domainId.toLowerCase()) {
       throw new Error(
-        `Flux402 spend cap exceeded: next=${nextAmount.toString()} > maxSpend=${this.maxSpend.toString()}`,
+        `Flux402 domainId mismatch: expected=${this.domainId}, got=${req.domainId}`,
       );
     }
 
-    const nextNonce = this.nonce + 1n;
-    const expiresAt =
-      this.ttlSeconds > 0
-        ? BigInt(Math.floor(Date.now() / 1000) + this.ttlSeconds)
-        : 0n;
-
-    const voucher: SignedVoucher = await signVoucher(
-      {
-        domainId: req.domainId || this.domainId,
-        vaultId: this.vaultId,
-        cumulativeAmount: nextAmount,
-        nonce: nextNonce,
-        expiresAt,
-      },
-      this.privateKeyHex,
-    );
-
-    this.cumulativeAmount = nextAmount;
-    this.nonce = nextNonce;
-
-    this.onPayment?.({
-      url: typeof input === "string" ? input : input.toString(),
-      price: req.price,
-      cumulativeAmount: nextAmount,
-      nonce: nextNonce,
-      voucher,
-    });
-
-    const headers = new Headers(init.headers);
-    const voucherHeaders = buildVoucherHeaders(voucher);
-    for (const [k, v] of Object.entries(voucherHeaders)) {
-      headers.set(k, v);
+    if (
+      this.expectedProvider &&
+      req.provider &&
+      req.provider !== this.expectedProvider
+    ) {
+      throw new Error(
+        `Flux402 provider mismatch: expected=${this.expectedProvider}, got=${req.provider}`,
+      );
     }
 
-    return this.fetchImpl(input, {
-      ...init,
-      headers,
+    return this.withLock(async () => {
+      const nextAmount = this.cumulativeAmount + req.price;
+      if (this.maxSpend !== undefined && nextAmount > this.maxSpend) {
+        throw new Error(
+          `Flux402 spend cap exceeded: next=${nextAmount.toString()} > maxSpend=${this.maxSpend.toString()}`,
+        );
+      }
+
+      const nextNonce = this.nonce + 1n;
+      const expiresAt =
+        this.ttlSeconds > 0
+          ? BigInt(Math.floor(Date.now() / 1000) + this.ttlSeconds)
+          : 0n;
+
+      const voucher: SignedVoucher = await signVoucher(
+        {
+          domainId: this.domainId,
+          vaultId: this.vaultId,
+          cumulativeAmount: nextAmount,
+          nonce: nextNonce,
+          expiresAt,
+        },
+        this.privateKeyHex,
+      );
+
+      const headers = new Headers(init.headers);
+      const voucherHeaders = buildVoucherHeaders(voucher);
+      for (const [k, v] of Object.entries(voucherHeaders)) {
+        headers.set(k, v);
+      }
+
+      const retryRes = await this.fetchImpl(input, {
+        ...init,
+        headers,
+      });
+
+      if (retryRes.ok || retryRes.headers.has("x-flux402-receipt-nonce")) {
+        this.cumulativeAmount = nextAmount;
+        this.nonce = nextNonce;
+        this.onPayment?.({
+          url: typeof input === "string" ? input : input.toString(),
+          price: req.price,
+          cumulativeAmount: nextAmount,
+          nonce: nextNonce,
+          voucher,
+        });
+      }
+
+      return retryRes;
     });
   }
 }

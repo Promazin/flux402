@@ -35,6 +35,7 @@ export interface Flux402ClientOptions {
   vaultId: bigint | number;
   domainId: string;
   privateKeyHex: string;
+  expectedProvider?: string;
   initialCumulativeAmount?: bigint | number;
   initialNonce?: bigint | number;
   maxSpend?: bigint | number;
