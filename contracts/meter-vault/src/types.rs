@@ -51,4 +51,5 @@ pub enum DataKey {
     Config,
     NextVaultId,
     Vault(u64),
+    Paused,
 }

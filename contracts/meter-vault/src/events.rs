@@ -49,6 +49,20 @@ pub struct VaultClosed {
     pub total_settled: i128,
 }
 
+#[contractevent(topics = ["vault", "config"])]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ConfigUpdated {
+    pub treasury: Address,
+    pub fee_bps: u32,
+    pub grace_period_secs: u64,
+}
+
+#[contractevent(topics = ["vault", "paused"])]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PauseChanged {
+    pub paused: bool,
+}
+
 pub fn emit_vault_opened(
     env: &Env,
     vault_id: u64,
@@ -111,4 +125,17 @@ pub fn emit_vault_closed(env: &Env, vault_id: u64, refunded: i128, total_settled
         total_settled,
     }
     .publish(env);
+}
+
+pub fn emit_config_updated(env: &Env, treasury: &Address, fee_bps: u32, grace_period_secs: u64) {
+    ConfigUpdated {
+        treasury: treasury.clone(),
+        fee_bps,
+        grace_period_secs,
+    }
+    .publish(env);
+}
+
+pub fn emit_pause_changed(env: &Env, paused: bool) {
+    PauseChanged { paused }.publish(env);
 }

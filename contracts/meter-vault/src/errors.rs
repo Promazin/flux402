@@ -21,4 +21,5 @@ pub enum VaultError {
     SpendCapExceeded = 15,
     GracePeriodNotElapsed = 16,
     ProviderMismatch = 17,
+    ContractPaused = 18,
 }

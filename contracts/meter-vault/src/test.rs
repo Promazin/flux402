@@ -228,3 +228,50 @@ fn test_batch_settle_and_provider_close() {
     assert_eq!(refund, 280_000);
     assert_eq!(h.client.get_vault(&v_id1).status, VaultStatus::Closed);
 }
+
+#[test]
+fn test_admin_update_config_and_pause_guard() {
+    let h = setup_harness();
+    let vault_id = h
+        .client
+        .open_vault(&h.consumer, &h.provider, &h.signer_pubkey, &500_000, &500_000);
+
+    // Update config: new treasury, 2.5% fee (250 bps), 7200s grace period
+    let new_treasury = Address::generate(&h.env);
+    h.client.update_config(&new_treasury, &250, &7_200);
+    let cfg = h.client.get_config();
+    assert_eq!(cfg.treasury, new_treasury);
+    assert_eq!(cfg.fee_bps, 250);
+    assert_eq!(cfg.grace_period_secs, 7_200);
+
+    // Invalid fee_bps (> 1000) is rejected
+    assert!(h.client.try_update_config(&new_treasury, &1_500, &7_200).is_err());
+
+    // Pausing blocks open_vault and top_up, but allows settle_voucher and exits
+    assert!(!h.client.is_paused());
+    h.client.set_paused(&true);
+    assert!(h.client.is_paused());
+
+    assert!(h
+        .client
+        .try_open_vault(&h.consumer, &h.provider, &h.signer_pubkey, &100_000, &100_000)
+        .is_err());
+    assert!(h.client.try_top_up(&vault_id, &50_000).is_err());
+
+    // Settlement still works while paused (with updated 2.5% fee -> 2_500)
+    let v1 = sign_voucher(&h.env, &h.signing_key, &h.domain, vault_id, 100_000, 1, 0);
+    assert_eq!(h.client.settle_voucher(&v1), 100_000);
+    assert_eq!(h.token.balance(&new_treasury), 2_500);
+
+    // Grace-period exit still works while paused
+    let unlock = h.client.request_close(&vault_id);
+    h.env.ledger().with_mut(|l| l.timestamp = unlock);
+    assert_eq!(h.client.finalize_close(&vault_id), 400_000);
+
+    // Unpause restores open_vault
+    h.client.set_paused(&false);
+    let v2_id = h
+        .client
+        .open_vault(&h.consumer, &h.provider, &h.signer_pubkey, &100_000, &100_000);
+    assert_eq!(v2_id, 2);
+}

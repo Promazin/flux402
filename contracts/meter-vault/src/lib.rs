@@ -54,8 +54,52 @@ impl MeterVaultContract {
         };
         env.storage().instance().set(&DataKey::Config, &config);
         env.storage().instance().set(&DataKey::NextVaultId, &1u64);
+        env.storage().instance().set(&DataKey::Paused, &false);
         extend_instance(&env);
         Ok(())
+    }
+
+    /// Updates treasury, fee_bps, and grace period. Callable only by contract admin.
+    pub fn update_config(
+        env: Env,
+        treasury: Address,
+        fee_bps: u32,
+        grace_period_secs: u64,
+    ) -> Result<(), VaultError> {
+        let mut config = read_config(&env)?;
+        config.admin.require_auth();
+        if fee_bps > MAX_FEE_BPS {
+            return Err(VaultError::InvalidFeeBps);
+        }
+
+        config.treasury = treasury.clone();
+        config.fee_bps = fee_bps;
+        config.grace_period_secs = grace_period_secs;
+        env.storage().instance().set(&DataKey::Config, &config);
+        extend_instance(&env);
+
+        events::emit_config_updated(&env, &treasury, fee_bps, grace_period_secs);
+        Ok(())
+    }
+
+    /// Pauses or unpauses new vault creation and top-ups. Settlement and exits remain enabled.
+    pub fn set_paused(env: Env, paused: bool) -> Result<(), VaultError> {
+        let config = read_config(&env)?;
+        config.admin.require_auth();
+
+        env.storage().instance().set(&DataKey::Paused, &paused);
+        extend_instance(&env);
+
+        events::emit_pause_changed(&env, paused);
+        Ok(())
+    }
+
+    /// Returns whether new vault creation and top-ups are currently paused.
+    pub fn is_paused(env: Env) -> bool {
+        env.storage()
+            .instance()
+            .get(&DataKey::Paused)
+            .unwrap_or(false)
     }
 
     /// Opens a metered USDC vault for a consumer -> provider relationship with an agent Ed25519 pubkey.
@@ -68,6 +112,9 @@ impl MeterVaultContract {
         max_spend: i128,
     ) -> Result<u64, VaultError> {
         let config = read_config(&env)?;
+        if Self::is_paused(env.clone()) {
+            return Err(VaultError::ContractPaused);
+        }
         consumer.require_auth();
 
         if deposit <= 0 {
@@ -115,6 +162,9 @@ impl MeterVaultContract {
     /// Adds additional funds to an active vault.
     pub fn top_up(env: Env, vault_id: u64, amount: i128) -> Result<(), VaultError> {
         let config = read_config(&env)?;
+        if Self::is_paused(env.clone()) {
+            return Err(VaultError::ContractPaused);
+        }
         if amount <= 0 {
             return Err(VaultError::InvalidAmount);
         }
