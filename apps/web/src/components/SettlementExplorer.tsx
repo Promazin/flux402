@@ -2,16 +2,21 @@ import { CheckCircle2, Layers } from "lucide-react";
 import { useState } from "react";
 import {
   api,
-  formatUsdc,
+  formatToken,
   type ChainEvent,
   type DashboardStats,
   type Settlement,
 } from "../lib/api.ts";
+import { signSorobanTransaction } from "../lib/wallet.ts";
 
 interface SettlementExplorerProps {
   stats: DashboardStats | null;
   settlements: Settlement[];
   events: ChainEvent[];
+  walletAddress: string;
+  walletSource: "freighter" | "demo";
+  sorobanMode: "soroban-rpc" | "sandbox";
+  tokenSymbol: string;
   onSettled: () => Promise<void>;
 }
 
@@ -19,10 +24,16 @@ export function SettlementExplorer({
   stats,
   settlements,
   events,
+  walletAddress,
+  walletSource,
+  sorobanMode,
+  tokenSymbol,
   onSettled,
 }: SettlementExplorerProps) {
   const [busy, setBusy] = useState(false);
   const [resultMsg, setResultMsg] = useState<string | null>(null);
+  const canSettleFreighter =
+    walletSource === "freighter" && sorobanMode === "soroban-rpc";
 
   const handleBatchSettle = async () => {
     setBusy(true);
@@ -30,11 +41,41 @@ export function SettlementExplorer({
     try {
       const res = await api.runBatchSettlement();
       await onSettled();
+      const parts: string[] = [];
+      if (res.settledVouchers > 0) {
+        parts.push(
+          `Settled ${res.settledVouchers} off-chain voucher(s) across ${res.settledVaults} vault(s) (${formatToken(res.totalDeltaStroops, tokenSymbol)}).`,
+        );
+      } else {
+        parts.push("No pending off-chain vouchers settled.");
+      }
+      if (res.skippedExpired) {
+        parts.push(`Skipped ${res.skippedExpired} expired vault(s).`);
+      }
+      if (res.errors?.length) {
+        parts.push(`Warnings: ${res.errors.join("; ")}`);
+      }
+      setResultMsg(parts.join(" "));
+    } catch (err) {
+      setResultMsg(err instanceof Error ? err.message : "Batch settlement failed");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleFreighterSettle = async () => {
+    setBusy(true);
+    setResultMsg(null);
+    try {
+      const prep = await api.prepareBatchSettleTx(walletAddress);
+      const signedXdr = await signSorobanTransaction(prep.xdr, prep.networkPassphrase);
+      const submitted = await api.submitSignedTx(signedXdr);
+      await onSettled();
       setResultMsg(
-        res.settledVouchers > 0
-          ? `Settled ${res.settledVouchers} off-chain voucher(s) across ${res.settledVaults} vault(s) (${formatUsdc(res.totalDeltaStroops)}).`
-          : "No pending off-chain vouchers to settle.",
+        `Submitted on-chain batch_settle (${prep.voucherCount} vault(s)) — tx: ${submitted.hash}`,
       );
+    } catch (err) {
+      setResultMsg(err instanceof Error ? err.message : "Freighter settlement failed");
     } finally {
       setBusy(false);
     }
@@ -51,19 +92,31 @@ export function SettlementExplorer({
             Compresses N signed off-chain API vouchers per vault into a single{" "}
             <code className="text-emerald-300">batch_settle</code> transaction. Pending:{" "}
             <strong className="text-amber-300">
-              {stats ? `${stats.pendingVouchers} calls (${formatUsdc(stats.totalPendingStroops)})` : "0"}
+              {stats ? `${stats.pendingVouchers} calls (${formatToken(stats.totalPendingStroops, tokenSymbol)})` : "0"}
             </strong>
           </p>
           {resultMsg && <p className="mt-2 text-xs text-emerald-400">{resultMsg}</p>}
         </div>
-        <button
-          onClick={handleBatchSettle}
-          disabled={busy}
-          className="inline-flex items-center gap-2 rounded-lg bg-emerald-500 px-4 py-2.5 text-sm font-semibold text-slate-950 transition hover:bg-emerald-400 disabled:opacity-50"
-        >
-          <Layers className="h-4 w-4" />
-          {busy ? "Settling..." : "Run Batch Settlement"}
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          {canSettleFreighter && (
+            <button
+              onClick={handleFreighterSettle}
+              disabled={busy}
+              className="inline-flex items-center gap-2 rounded-lg border border-sky-500/40 bg-sky-500/15 px-4 py-2.5 text-sm font-semibold text-sky-300 transition hover:bg-sky-500/25 disabled:opacity-50"
+            >
+              <Layers className="h-4 w-4" />
+              Settle My On-Chain Vaults (Freighter)
+            </button>
+          )}
+          <button
+            onClick={handleBatchSettle}
+            disabled={busy}
+            className="inline-flex items-center gap-2 rounded-lg bg-emerald-500 px-4 py-2.5 text-sm font-semibold text-slate-950 transition hover:bg-emerald-400 disabled:opacity-50"
+          >
+            <Layers className="h-4 w-4" />
+            {busy ? "Settling..." : "Run Batch Settlement"}
+          </button>
+        </div>
       </div>
 
       <div className="grid gap-6 lg:grid-cols-2">
@@ -85,7 +138,7 @@ export function SettlementExplorer({
                       Batch #{s.id} ({s.voucher_count} calls compressed)
                     </span>
                     <span className="font-semibold text-white">
-                      {formatUsdc(s.total_delta)}
+                      {formatToken(s.total_delta, tokenSymbol)}
                     </span>
                   </div>
                   <div className="mt-1 font-mono text-[11px] text-slate-400">

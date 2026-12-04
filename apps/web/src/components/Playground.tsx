@@ -1,12 +1,13 @@
 import { Flux402Client, generateAgentKeypair, type AgentKeypair } from "@flux402/sdk";
 import { Bot, Layers, Play, Repeat, Sparkles } from "lucide-react";
 import { useState } from "react";
-import { api, formatUsdc, type Provider } from "../lib/api.ts";
+import { api, formatToken, type Provider } from "../lib/api.ts";
 
 interface PlaygroundProps {
   providers: Provider[];
   domainId: string;
   walletAddress: string;
+  tokenSymbol: string;
   onActivity: () => Promise<void>;
 }
 
@@ -17,21 +18,40 @@ interface LogEntry {
   tone: "info" | "warn" | "ok";
 }
 
+function getProviderCallUrl(provider: Provider): string {
+  if (provider.endpoint_base.startsWith("/v1/metered/")) {
+    return provider.endpoint_base;
+  }
+  return `/v1/proxy/${provider.id}`;
+}
+
 export function Playground({
   providers,
   domainId,
   walletAddress,
+  tokenSymbol,
   onActivity,
 }: PlaygroundProps) {
-  const [selectedEndpoint, setSelectedEndpoint] = useState("/v1/metered/summarize");
+  const [selectedProviderId, setSelectedProviderId] = useState<number>(
+    providers[0]?.id ?? 1,
+  );
   const [promptText, setPromptText] = useState(
     "Stellar Soroban enables sub-cent pay-per-call AI agent settlement with 5-second finality and zero credit card minimums.",
   );
   const [agentKeypair, setAgentKeypair] = useState<AgentKeypair | null>(null);
   const [vaultId, setVaultId] = useState<number | null>(null);
+  const [vaultProviderId, setVaultProviderId] = useState<number | null>(null);
   const [client, setClient] = useState<Flux402Client | null>(null);
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [busy, setBusy] = useState(false);
+
+  const selectedProvider =
+    providers.find((p) => p.id === selectedProviderId) ?? providers[0];
+  const targetEndpoint = selectedProvider
+    ? getProviderCallUrl(selectedProvider)
+    : "/v1/metered/summarize";
+  const providerMismatch =
+    vaultProviderId !== null && selectedProvider && vaultProviderId !== selectedProvider.id;
 
   const appendLog = (step: string, detail: string, tone: LogEntry["tone"] = "info") => {
     setLogs((prev) => [
@@ -44,13 +64,12 @@ export function Playground({
     setBusy(true);
     try {
       const kp = await generateAgentKeypair();
-      const provider =
-        providers.find((p) => p.endpoint_base === selectedEndpoint) ?? providers[0];
+      const provider = selectedProvider ?? providers[0];
       const { vault } = await api.createVault({
         consumer: walletAddress,
         providerId: provider?.id ?? 1,
         signerPubkey: kp.publicKeyHex,
-        deposited: "250000", // 0.025 USDC
+        deposited: "250000", // 0.025
         maxSpend: "250000",
       });
 
@@ -58,11 +77,12 @@ export function Playground({
         vaultId: vault.id,
         domainId,
         privateKeyHex: kp.privateKeyHex,
+        expectedProvider: provider?.payout,
         maxSpend: 250_000n,
         onPayment: ({ price, cumulativeAmount, nonce, voucher }) => {
           appendLog(
             "2. Ed25519 Signed 80B Voucher",
-            `Nonce #${nonce.toString()} | +${formatUsdc(price)} (cum: ${formatUsdc(cumulativeAmount)}) | sig=${voucher.signature.slice(0, 20)}...`,
+            `Nonce #${nonce.toString()} | +${formatToken(price, tokenSymbol)} (cum: ${formatToken(cumulativeAmount, tokenSymbol)}) | sig=${voucher.signature.slice(0, 20)}...`,
             "warn",
           );
         },
@@ -70,10 +90,11 @@ export function Playground({
 
       setAgentKeypair(kp);
       setVaultId(vault.id);
+      setVaultProviderId(provider?.id ?? 1);
       setClient(fxClient);
       appendLog(
         "Agent Ready",
-        `Vault #${vault.id} funded ($0.0250 USDC) | Pubkey ${kp.publicKeyHex.slice(0, 16)}...`,
+        `Vault #${vault.id} funded (${formatToken(250_000, tokenSymbol)}) for ${provider?.name ?? "Provider"} | Pubkey ${kp.publicKeyHex.slice(0, 16)}...`,
         "ok",
       );
       await onActivity();
@@ -86,11 +107,11 @@ export function Playground({
 
   const sendOneCall = async () => {
     if (!client) return;
-    appendLog("1. Request ->", `${selectedEndpoint} (no voucher yet -> expecting 402)`, "info");
+    appendLog("1. Request ->", `${targetEndpoint} (no voucher yet -> expecting 402)`, "info");
 
-    const isGet = selectedEndpoint === "/v1/metered/oracle";
+    const isGet = targetEndpoint === "/v1/metered/oracle";
     const res = await client.fetch(
-      isGet ? `${selectedEndpoint}?pair=XLM/USDC` : selectedEndpoint,
+      isGet ? `${targetEndpoint}?pair=XLM/USDC` : targetEndpoint,
       isGet
         ? { method: "GET" }
         : {
@@ -104,7 +125,7 @@ export function Playground({
     const remaining = res.headers.get("x-flux402-remaining") ?? "0";
     appendLog(
       `3. HTTP ${res.status} OK`,
-      `Remaining: ${formatUsdc(remaining)} | Response: ${JSON.stringify(body)}`,
+      `Remaining: ${formatToken(remaining, tokenSymbol)} | Response: ${JSON.stringify(body)}`,
       "ok",
     );
   };
@@ -130,7 +151,7 @@ export function Playground({
       const res = await api.runBatchSettlement();
       appendLog(
         "Batch Settled to Ledger",
-        `Compressed ${res.settledVouchers} off-chain call(s) into ${res.settlements.length} batch (${formatUsdc(res.totalDeltaStroops)})`,
+        `Compressed ${res.settledVouchers} off-chain call(s) into ${res.settlements.length} batch (${formatToken(res.totalDeltaStroops, tokenSymbol)})`,
         "ok",
       );
       await onActivity();
@@ -169,7 +190,7 @@ export function Playground({
             <div className="mt-1 text-slate-400">
               Cumulative Signed:{" "}
               <strong className="text-amber-300">
-                {formatUsdc(client.state.cumulativeAmount)}
+                {formatToken(client.state.cumulativeAmount, tokenSymbol)}
               </strong>
             </div>
           </div>
@@ -178,16 +199,21 @@ export function Playground({
         <div>
           <label className="block text-xs font-medium text-slate-300">Metered Endpoint</label>
           <select
-            value={selectedEndpoint}
-            onChange={(e) => setSelectedEndpoint(e.target.value)}
+            value={selectedProviderId}
+            onChange={(e) => setSelectedProviderId(Number(e.target.value))}
             className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
           >
             {providers.map((p) => (
-              <option key={p.id} value={p.endpoint_base}>
-                {p.endpoint_base} ({formatUsdc(p.price_per_call)})
+              <option key={p.id} value={p.id}>
+                {getProviderCallUrl(p)} ({formatToken(p.price_per_call, tokenSymbol)})
               </option>
             ))}
           </select>
+          {providerMismatch && (
+            <p className="mt-1.5 text-[11px] text-amber-300">
+              Active vault #{vaultId} is bound to provider #{vaultProviderId}. Re-provision to meter calls for this provider.
+            </p>
+          )}
         </div>
 
         <div>

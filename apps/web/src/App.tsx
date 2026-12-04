@@ -59,6 +59,7 @@ export default function App() {
   };
 
   const activeAddress = wallet?.address ?? DEFAULT_WALLET;
+  const tokenSymbol = stats?.tokenSymbol ?? "XLM";
 
   const navItems: { id: Tab; label: string; icon: typeof Activity }[] = [
     { id: "overview", label: "Overview", icon: Activity },
@@ -139,6 +140,7 @@ export default function App() {
           <Overview
             stats={stats}
             providers={providers}
+            tokenSymbol={tokenSymbol}
             onGoPlayground={() => setTab("playground")}
           />
         )}
@@ -150,6 +152,7 @@ export default function App() {
             walletAddress={activeAddress}
             walletSource={wallet?.source ?? "demo"}
             sorobanMode={stats?.indexer.mode ?? "sandbox"}
+            tokenSymbol={tokenSymbol}
             onChanged={refreshAll}
           />
         )}
@@ -158,6 +161,9 @@ export default function App() {
           <ProviderOnboarding
             providers={providers}
             walletAddress={activeAddress}
+            walletSource={wallet?.source ?? "demo"}
+            registryContractId={stats?.registryContractId}
+            tokenSymbol={tokenSymbol}
             onChanged={refreshAll}
           />
         )}
@@ -167,6 +173,7 @@ export default function App() {
             providers={providers}
             domainId={stats?.domainId ?? "ab".repeat(32)}
             walletAddress={activeAddress}
+            tokenSymbol={tokenSymbol}
             onActivity={refreshAll}
           />
         )}
@@ -176,6 +183,10 @@ export default function App() {
             stats={stats}
             settlements={settlements}
             events={events}
+            walletAddress={activeAddress}
+            walletSource={wallet?.source ?? "demo"}
+            sorobanMode={stats?.indexer.mode ?? "sandbox"}
+            tokenSymbol={tokenSymbol}
             onSettled={refreshAll}
           />
         )}

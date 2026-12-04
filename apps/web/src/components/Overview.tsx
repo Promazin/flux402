@@ -1,13 +1,14 @@
 import { ArrowUpRight, Cpu, DollarSign, Layers, ShieldCheck } from "lucide-react";
-import { formatUsdc, type DashboardStats, type Provider } from "../lib/api.ts";
+import { formatToken, type DashboardStats, type Provider } from "../lib/api.ts";
 
 interface OverviewProps {
   stats: DashboardStats | null;
   providers: Provider[];
+  tokenSymbol: string;
   onGoPlayground: () => void;
 }
 
-export function Overview({ stats, providers, onGoPlayground }: OverviewProps) {
+export function Overview({ stats, providers, tokenSymbol, onGoPlayground }: OverviewProps) {
   const cards = [
     {
       label: "Total Calls Metered",
@@ -16,9 +17,9 @@ export function Overview({ stats, providers, onGoPlayground }: OverviewProps) {
       icon: Cpu,
     },
     {
-      label: "Volume Settled (USDC)",
-      value: stats ? formatUsdc(stats.totalSettledStroops) : "$0.0000",
-      sub: `Pending: ${stats ? formatUsdc(stats.totalPendingStroops) : "$0.0000"}`,
+      label: `Volume Settled (${tokenSymbol})`,
+      value: stats ? formatToken(stats.totalSettledStroops, tokenSymbol) : formatToken(0, tokenSymbol),
+      sub: `Pending: ${stats ? formatToken(stats.totalPendingStroops, tokenSymbol) : formatToken(0, tokenSymbol)}`,
       icon: DollarSign,
     },
     {
@@ -89,7 +90,7 @@ export function Overview({ stats, providers, onGoPlayground }: OverviewProps) {
               </div>
               <div className="text-left sm:text-right">
                 <div className="text-sm font-semibold text-emerald-400">
-                  {formatUsdc(p.price_per_call)} / call
+                  {formatToken(p.price_per_call, tokenSymbol)} / call
                 </div>
                 <div className="text-xs text-slate-500">
                   {p.price_per_call} stroops

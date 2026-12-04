@@ -8,6 +8,7 @@ export interface Provider {
   upstream_url: string;
   price_per_call: string;
   active: number;
+  on_chain: number;
   created_at: number;
 }
 
@@ -25,6 +26,7 @@ export interface Vault {
   settled_nonce: number;
   status: "Active" | "Closing" | "Closed";
   unlock_time: number;
+  on_chain: number;
   created_at: number;
   updated_at: number;
 }
@@ -61,6 +63,8 @@ export interface DashboardStats {
   totalPendingStroops: string;
   domainId: string;
   networkPassphrase: string;
+  tokenSymbol: string;
+  registryContractId?: string;
   indexer: {
     mode: "soroban-rpc" | "sandbox";
     running: boolean;
@@ -69,10 +73,20 @@ export interface DashboardStats {
   };
 }
 
-export function formatUsdc(stroops: string | number | bigint): string {
+export function formatToken(
+  stroops: string | number | bigint,
+  symbol = "XLM",
+): string {
   const n = Number(stroops) / 10_000_000;
-  if (n > 0 && n < 0.0001) return `$${n.toFixed(6)}`;
-  return `$${n.toFixed(4)}`;
+  const formatted = n > 0 && n < 0.0001 ? n.toFixed(6) : n.toFixed(4);
+  if (symbol === "USDC" || symbol === "EURC") {
+    return `$${formatted}`;
+  }
+  return `${formatted} ${symbol}`;
+}
+
+export function formatUsdc(stroops: string | number | bigint): string {
+  return formatToken(stroops, "USDC");
 }
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
@@ -94,6 +108,8 @@ export const api = {
   getStats: () => requestJson<DashboardStats>("/api/stats"),
   getProviders: () => requestJson<{ providers: Provider[] }>("/api/providers"),
   createProvider: (payload: {
+    onChainProviderId?: number;
+    onChain?: boolean;
     name: string;
     description: string;
     owner: string;
@@ -125,8 +141,65 @@ export const api = {
         body: JSON.stringify(payload),
       },
     ),
+  prepareTopUpTx: (payload: { consumer: string; vaultId: number; amount: string }) =>
+    requestJson<{ xdr: string; networkPassphrase: string }>(
+      "/api/tx/prepare-topup",
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    ),
+  prepareRequestCloseTx: (payload: { consumer: string; vaultId: number }) =>
+    requestJson<{ xdr: string; networkPassphrase: string }>(
+      "/api/tx/prepare-request-close",
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    ),
+  prepareFinalizeCloseTx: (payload: { consumer: string; vaultId: number }) =>
+    requestJson<{ xdr: string; networkPassphrase: string }>(
+      "/api/tx/prepare-finalize-close",
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    ),
+  prepareBatchSettleTx: (providerAddress: string) =>
+    requestJson<{ xdr: string; networkPassphrase: string; voucherCount: number }>(
+      "/api/tx/prepare-batch-settle",
+      {
+        method: "POST",
+        body: JSON.stringify({ providerAddress }),
+      },
+    ),
+  prepareRegisterProviderTx: (payload: {
+    owner: string;
+    payout: string;
+    metadataUri: string;
+    pricePerUnit: string;
+  }) =>
+    requestJson<{ xdr: string; networkPassphrase: string }>(
+      "/api/tx/prepare-register-provider",
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    ),
+  prepareProviderStatusTx: (payload: {
+    caller: string;
+    providerId: number;
+    active: boolean;
+  }) =>
+    requestJson<{ xdr: string; networkPassphrase: string }>(
+      "/api/tx/prepare-provider-status",
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    ),
   submitSignedTx: (signedXdr: string) =>
-    requestJson<{ hash: string; status: string; ledger?: number }>(
+    requestJson<{ hash: string; status: string; ledger?: number; returnValue?: unknown }>(
       "/api/tx/submit",
       {
         method: "POST",
@@ -135,6 +208,8 @@ export const api = {
     ),
   getVaults: () => requestJson<{ vaults: Vault[] }>("/api/vaults"),
   createVault: (payload: {
+    onChainVaultId?: number;
+    onChain?: boolean;
     consumer: string;
     providerId: number;
     signerPubkey: string;
@@ -155,6 +230,11 @@ export const api = {
       method: "POST",
       body: JSON.stringify({}),
     }),
+  finalizeCloseVault: (id: number) =>
+    requestJson<{ vault: Vault }>(`/api/vaults/${id}/finalize-close`, {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
   getSettlements: () =>
     requestJson<{ settlements: Settlement[] }>("/api/settlements"),
   runBatchSettlement: () =>
@@ -163,6 +243,8 @@ export const api = {
       settledVaults: number;
       settledVouchers: number;
       totalDeltaStroops: string;
+      skippedExpired?: number;
+      errors?: string[];
     }>("/api/settlements/run", { method: "POST", body: JSON.stringify({}) }),
   getEvents: () => requestJson<{ events: ChainEvent[] }>("/api/events"),
 };

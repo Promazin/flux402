@@ -1,7 +1,7 @@
 import { generateAgentKeypair } from "@flux402/sdk";
-import { KeyRound, Lock, Plus, RefreshCw } from "lucide-react";
+import { CheckCircle, KeyRound, Lock, Plus, RefreshCw } from "lucide-react";
 import { useState } from "react";
-import { api, formatUsdc, type Provider, type Vault } from "../lib/api.ts";
+import { api, formatToken, type Provider, type Vault } from "../lib/api.ts";
 import { signSorobanTransaction } from "../lib/wallet.ts";
 
 interface VaultManagerProps {
@@ -10,6 +10,7 @@ interface VaultManagerProps {
   walletAddress: string;
   walletSource: "freighter" | "demo";
   sorobanMode: "soroban-rpc" | "sandbox";
+  tokenSymbol: string;
   onChanged: () => Promise<void>;
 }
 
@@ -19,6 +20,7 @@ export function VaultManager({
   walletAddress,
   walletSource,
   sorobanMode,
+  tokenSymbol,
   onChanged,
 }: VaultManagerProps) {
   const [providerId, setProviderId] = useState<number>(providers[0]?.id ?? 1);
@@ -55,6 +57,9 @@ export function VaultManager({
       const deposited = String(Math.round(Number(depositUsdc) * 10_000_000));
       const maxSpend = String(Math.round(Number(maxSpendUsdc) * 10_000_000));
 
+      let onChainVaultId: number | undefined;
+      let isOnChain = false;
+
       if (signOnChain && canSignOnChain) {
         const prep = await api.prepareOpenVaultTx({
           consumer: walletAddress,
@@ -66,9 +71,16 @@ export function VaultManager({
         const signedXdr = await signSorobanTransaction(prep.xdr, prep.networkPassphrase);
         const submitted = await api.submitSignedTx(signedXdr);
         setTxHash(submitted.hash);
+        const parsedId = Number(submitted.returnValue);
+        if (Number.isInteger(parsedId) && parsedId > 0) {
+          onChainVaultId = parsedId;
+        }
+        isOnChain = true;
       }
 
       await api.createVault({
+        onChainVaultId,
+        onChain: isOnChain,
         consumer: walletAddress,
         providerId,
         signerPubkey: pub,
@@ -77,8 +89,8 @@ export function VaultManager({
       });
       await onChanged();
       setMsg(
-        signOnChain && canSignOnChain
-          ? "Metered vault opened on Stellar Testnet & registered locally."
+        isOnChain
+          ? `Metered vault #${onChainVaultId ?? "?"} opened on Stellar Testnet & registered locally.`
           : "Metered vault opened.",
       );
     } catch (err) {
@@ -88,21 +100,69 @@ export function VaultManager({
     }
   };
 
-  const handleTopUp = async (id: number) => {
+  const handleTopUp = async (v: Vault) => {
     setBusy(true);
+    setMsg(null);
     try {
-      await api.topUpVault(id, "100000");
+      const addAmount = "100000";
+      if (v.on_chain === 1 && canSignOnChain) {
+        const prep = await api.prepareTopUpTx({
+          consumer: walletAddress,
+          vaultId: v.id,
+          amount: addAmount,
+        });
+        const signedXdr = await signSorobanTransaction(prep.xdr, prep.networkPassphrase);
+        const submitted = await api.submitSignedTx(signedXdr);
+        setTxHash(submitted.hash);
+      }
+      await api.topUpVault(v.id, addAmount);
       await onChanged();
+    } catch (err) {
+      setMsg(err instanceof Error ? err.message : "Top-up failed");
     } finally {
       setBusy(false);
     }
   };
 
-  const handleClose = async (id: number) => {
+  const handleClose = async (v: Vault) => {
     setBusy(true);
+    setMsg(null);
     try {
-      await api.requestCloseVault(id);
+      if (v.on_chain === 1 && canSignOnChain) {
+        const prep = await api.prepareRequestCloseTx({
+          consumer: walletAddress,
+          vaultId: v.id,
+        });
+        const signedXdr = await signSorobanTransaction(prep.xdr, prep.networkPassphrase);
+        const submitted = await api.submitSignedTx(signedXdr);
+        setTxHash(submitted.hash);
+      }
+      await api.requestCloseVault(v.id);
       await onChanged();
+    } catch (err) {
+      setMsg(err instanceof Error ? err.message : "Request close failed");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleFinalizeClose = async (v: Vault) => {
+    setBusy(true);
+    setMsg(null);
+    try {
+      if (v.on_chain === 1 && canSignOnChain) {
+        const prep = await api.prepareFinalizeCloseTx({
+          consumer: walletAddress,
+          vaultId: v.id,
+        });
+        const signedXdr = await signSorobanTransaction(prep.xdr, prep.networkPassphrase);
+        const submitted = await api.submitSignedTx(signedXdr);
+        setTxHash(submitted.hash);
+      }
+      await api.finalizeCloseVault(v.id);
+      await onChanged();
+    } catch (err) {
+      setMsg(err instanceof Error ? err.message : "Finalize close failed");
     } finally {
       setBusy(false);
     }
@@ -128,7 +188,7 @@ export function VaultManager({
           >
             {providers.map((p) => (
               <option key={p.id} value={p.id}>
-                {p.name} ({formatUsdc(p.price_per_call)}/call)
+                {p.name} ({formatToken(p.price_per_call, tokenSymbol)}/call)
               </option>
             ))}
           </select>
@@ -136,7 +196,7 @@ export function VaultManager({
 
         <div className="grid grid-cols-2 gap-3">
           <div>
-            <label className="block text-xs font-medium text-slate-300">Deposit (USDC)</label>
+            <label className="block text-xs font-medium text-slate-300">Deposit ({tokenSymbol})</label>
             <input
               type="number"
               step="0.001"
@@ -147,7 +207,7 @@ export function VaultManager({
             />
           </div>
           <div>
-            <label className="block text-xs font-medium text-slate-300">Max Cap (USDC)</label>
+            <label className="block text-xs font-medium text-slate-300">Max Cap ({tokenSymbol})</label>
             <input
               type="number"
               step="0.001"
@@ -237,6 +297,8 @@ export function VaultManager({
             const pend = Number(v.pending_cumulative);
             const settled = Number(v.settled);
             const pct = dep > 0 ? Math.min(100, Math.round((pend / dep) * 100)) : 0;
+            const nowSec = Math.floor(Date.now() / 1000);
+            const canFinalize = v.status === "Closing" && nowSec >= v.unlock_time;
 
             return (
               <div
@@ -246,6 +308,11 @@ export function VaultManager({
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
                     <span className="text-sm font-semibold text-white">Vault #{v.id}</span>
+                    {v.on_chain === 1 && (
+                      <span className="rounded-full bg-sky-500/15 px-2 py-0.5 text-[11px] font-medium text-sky-300">
+                        On-Chain
+                      </span>
+                    )}
                     <span
                       className={`rounded-full px-2 py-0.5 text-xs font-medium ${
                         v.status === "Active"
@@ -261,15 +328,15 @@ export function VaultManager({
                     {v.status === "Active" && (
                       <>
                         <button
-                          onClick={() => handleTopUp(v.id)}
+                          onClick={() => handleTopUp(v)}
                           disabled={busy}
                           className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-800 px-2.5 py-1 text-xs text-slate-200 hover:bg-slate-700"
                         >
                           <RefreshCw className="h-3 w-3" />
-                          +$0.01 Top-Up
+                          +0.01 {tokenSymbol} Top-Up
                         </button>
                         <button
-                          onClick={() => handleClose(v.id)}
+                          onClick={() => handleClose(v)}
                           disabled={busy}
                           className="inline-flex items-center gap-1 rounded-md border border-rose-500/30 bg-rose-500/10 px-2.5 py-1 text-xs text-rose-300 hover:bg-rose-500/20"
                         >
@@ -278,6 +345,18 @@ export function VaultManager({
                         </button>
                       </>
                     )}
+                    {v.status === "Closing" && (
+                      <button
+                        onClick={() => handleFinalizeClose(v)}
+                        disabled={busy || !canFinalize}
+                        className="inline-flex items-center gap-1 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-xs text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-50"
+                      >
+                        <CheckCircle className="h-3 w-3" />
+                        {canFinalize
+                          ? "Finalize Close & Refund"
+                          : `Unlocks in ${Math.max(0, v.unlock_time - nowSec)}s`}
+                      </button>
+                    )}
                   </div>
                 </div>
 
@@ -285,19 +364,19 @@ export function VaultManager({
                   <div>
                     <div className="text-slate-400">Deposited</div>
                     <div className="mt-0.5 font-semibold text-white">
-                      {formatUsdc(v.deposited)}
+                      {formatToken(v.deposited, tokenSymbol)}
                     </div>
                   </div>
                   <div>
                     <div className="text-slate-400">Metered (Pending)</div>
                     <div className="mt-0.5 font-semibold text-amber-300">
-                      {formatUsdc(pend - settled)}
+                      {formatToken(pend - settled, tokenSymbol)}
                     </div>
                   </div>
                   <div>
                     <div className="text-slate-400">Settled On-Chain</div>
                     <div className="mt-0.5 font-semibold text-emerald-400">
-                      {formatUsdc(v.settled)}
+                      {formatToken(v.settled, tokenSymbol)}
                     </div>
                   </div>
                 </div>
