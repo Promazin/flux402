@@ -224,6 +224,7 @@ export class FluxStore {
   }
 
   createProvider(input: {
+    id?: number;
     owner: string;
     payout: string;
     name: string;
@@ -231,13 +232,45 @@ export class FluxStore {
     endpointBase: string;
     upstreamUrl?: string;
     pricePerCall: string;
+    onChain?: boolean;
   }): ProviderRow {
     const now = Math.floor(Date.now() / 1000);
+    const onChain = input.onChain ? 1 : 0;
+    if (input.id !== undefined) {
+      this.db
+        .prepare(
+          `INSERT INTO providers
+           (id, owner, payout, name, description, endpoint_base, upstream_url, price_per_call, active, on_chain, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET
+             owner = excluded.owner,
+             payout = excluded.payout,
+             name = excluded.name,
+             description = excluded.description,
+             upstream_url = excluded.upstream_url,
+             price_per_call = excluded.price_per_call,
+             on_chain = excluded.on_chain`,
+        )
+        .run(
+          input.id,
+          input.owner,
+          input.payout,
+          input.name,
+          input.description,
+          input.endpointBase,
+          input.upstreamUrl ?? "",
+          input.pricePerCall,
+          onChain,
+          now,
+        );
+      return this.getProviderById(input.id)!;
+    }
+
     const res = this.db
       .prepare(
         `INSERT INTO providers
-         (owner, payout, name, description, endpoint_base, upstream_url, price_per_call, active, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)`,
+         (owner, payout, name, description, endpoint_base, upstream_url, price_per_call, active, on_chain, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
       )
       .run(
         input.owner,
@@ -247,6 +280,7 @@ export class FluxStore {
         input.endpointBase,
         input.upstreamUrl ?? "",
         input.pricePerCall,
+        onChain,
         now,
       );
     return this.getProviderById(Number(res.lastInsertRowid))!;
@@ -272,19 +306,53 @@ export class FluxStore {
   }
 
   createVault(input: {
+    id?: number;
     consumer: string;
     providerId: number;
     providerAddress: string;
     signerPubkey: string;
     deposited: string;
     maxSpend: string;
+    onChain?: boolean;
   }): VaultRow {
     const now = Math.floor(Date.now() / 1000);
+    const onChain = input.onChain ? 1 : 0;
+    if (input.id !== undefined) {
+      this.db
+        .prepare(
+          `INSERT INTO vaults
+           (id, consumer, provider_id, provider_address, signer_pubkey, deposited, settled, pending_cumulative, max_spend, last_nonce, settled_nonce, status, unlock_time, on_chain, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, '0', '0', ?, 0, 0, 'Active', 0, ?, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET
+             consumer = excluded.consumer,
+             provider_id = excluded.provider_id,
+             provider_address = excluded.provider_address,
+             signer_pubkey = excluded.signer_pubkey,
+             deposited = excluded.deposited,
+             max_spend = excluded.max_spend,
+             on_chain = excluded.on_chain,
+             updated_at = excluded.updated_at`,
+        )
+        .run(
+          input.id,
+          input.consumer,
+          input.providerId,
+          input.providerAddress,
+          input.signerPubkey,
+          input.deposited,
+          input.maxSpend,
+          onChain,
+          now,
+          now,
+        );
+      return this.getVault(input.id)!;
+    }
+
     const res = this.db
       .prepare(
         `INSERT INTO vaults
-         (consumer, provider_id, provider_address, signer_pubkey, deposited, settled, pending_cumulative, max_spend, last_nonce, settled_nonce, status, unlock_time, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, '0', '0', ?, 0, 0, 'Active', 0, ?, ?)`,
+         (consumer, provider_id, provider_address, signer_pubkey, deposited, settled, pending_cumulative, max_spend, last_nonce, settled_nonce, status, unlock_time, on_chain, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, '0', '0', ?, 0, 0, 'Active', 0, ?, ?, ?)`,
       )
       .run(
         input.consumer,
@@ -293,6 +361,7 @@ export class FluxStore {
         input.signerPubkey,
         input.deposited,
         input.maxSpend,
+        onChain,
         now,
         now,
       );
@@ -319,6 +388,104 @@ export class FluxStore {
       )
       .run(unlock, now, id);
     return this.getVault(id)!;
+  }
+
+  finalizeCloseVault(id: number): VaultRow {
+    const now = Math.floor(Date.now() / 1000);
+    this.db
+      .prepare("UPDATE vaults SET status = 'Closed', updated_at = ? WHERE id = ?")
+      .run(now, id);
+    return this.getVault(id)!;
+  }
+
+  updateVaultSpendCap(id: number, maxSpend: string): VaultRow {
+    const now = Math.floor(Date.now() / 1000);
+    this.db
+      .prepare("UPDATE vaults SET max_spend = ?, updated_at = ? WHERE id = ?")
+      .run(maxSpend, now, id);
+    return this.getVault(id)!;
+  }
+
+  reconcileVaultOpened(input: {
+    vaultId: number;
+    consumer: string;
+    provider: string;
+    deposit: string;
+    maxSpend: string;
+  }): void {
+    const existing = this.getVault(input.vaultId);
+    const now = Math.floor(Date.now() / 1000);
+    if (existing) {
+      this.db
+        .prepare(
+          "UPDATE vaults SET deposited = ?, max_spend = ?, on_chain = 1, updated_at = ? WHERE id = ?",
+        )
+        .run(input.deposit, input.maxSpend, now, input.vaultId);
+      return;
+    }
+    const provider = this.listProviders().find((p) => p.payout === input.provider);
+    this.createVault({
+      id: input.vaultId,
+      consumer: input.consumer,
+      providerId: provider?.id ?? 0,
+      providerAddress: input.provider,
+      signerPubkey: "",
+      deposited: input.deposit,
+      maxSpend: input.maxSpend,
+      onChain: true,
+    });
+  }
+
+  reconcileVaultToppedUp(input: { vaultId: number; newDeposited: string }): void {
+    const now = Math.floor(Date.now() / 1000);
+    this.db
+      .prepare("UPDATE vaults SET deposited = ?, updated_at = ? WHERE id = ?")
+      .run(input.newDeposited, now, input.vaultId);
+  }
+
+  reconcileVoucherSettled(input: {
+    vaultId: number;
+    nonce: number;
+    cumulativeSettled: string;
+  }): void {
+    const now = Math.floor(Date.now() / 1000);
+    this.db
+      .prepare(
+        `UPDATE vaults
+         SET settled = ?,
+             settled_nonce = MAX(settled_nonce, ?),
+             last_nonce = MAX(last_nonce, ?),
+             updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(input.cumulativeSettled, input.nonce, input.nonce, now, input.vaultId);
+    this.db
+      .prepare(
+        `UPDATE vouchers
+         SET settled_tx_hash = COALESCE(settled_tx_hash, 'onchain-indexed')
+         WHERE vault_id = ? AND nonce <= ? AND settled_tx_hash IS NULL`,
+      )
+      .run(input.vaultId, input.nonce);
+  }
+
+  reconcileCloseRequested(input: { vaultId: number; unlockTime: number }): void {
+    const now = Math.floor(Date.now() / 1000);
+    this.db
+      .prepare(
+        "UPDATE vaults SET status = 'Closing', unlock_time = ?, updated_at = ? WHERE id = ?",
+      )
+      .run(input.unlockTime, now, input.vaultId);
+  }
+
+  reconcileVaultClosed(input: { vaultId: number }): void {
+    const now = Math.floor(Date.now() / 1000);
+    this.db
+      .prepare("UPDATE vaults SET status = 'Closed', updated_at = ? WHERE id = ?")
+      .run(now, input.vaultId);
+  }
+
+  reconcileProviderStatus(input: { providerId: number; active: boolean }): void {
+    this.setProviderStatus(input.providerId, input.active);
   }
 
   acceptVoucherAtomic(input: {

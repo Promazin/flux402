@@ -11,10 +11,13 @@ export interface BatchSettleResult {
   settledVaults: number;
   settledVouchers: number;
   totalDeltaStroops: string;
+  skippedExpired: number;
+  errors: string[];
 }
 
 export class BatchSettler {
   private autoTimer: NodeJS.Timeout | null = null;
+  private settling = false;
 
   constructor(
     private readonly store: FluxStore,
@@ -42,42 +45,92 @@ export class BatchSettler {
     }
   }
 
-  async settleAllPending(): Promise<BatchSettleResult> {
-    const vaults = this.store.listVaults();
-    const byProvider = new Map<string, typeof vaults>();
-
-    for (const v of vaults) {
-      const delta = BigInt(v.pending_cumulative) - BigInt(v.settled);
-      if (delta > 0n && v.status !== "Closed") {
-        const list = byProvider.get(v.provider_address) ?? [];
-        list.push(v);
-        byProvider.set(v.provider_address, list);
+  private resolveProviderKeypair(providerAddress: string): Keypair | null {
+    const specific = this.config.providerSecretKeys[providerAddress];
+    if (specific) {
+      try {
+        const kp = Keypair.fromSecret(specific);
+        if (kp.publicKey() === providerAddress) return kp;
+      } catch {
+        // Ignore invalid secret
       }
     }
+    if (this.config.providerSecretKey) {
+      try {
+        const kp = Keypair.fromSecret(this.config.providerSecretKey);
+        if (kp.publicKey() === providerAddress) return kp;
+      } catch {
+        // Ignore invalid secret
+      }
+    }
+    return null;
+  }
 
-    const settlements: SettlementRow[] = [];
-    let settledVaults = 0;
-    let settledVouchers = 0;
-    let grandTotalDelta = 0n;
+  async settleAllPending(): Promise<BatchSettleResult> {
+    if (this.settling) {
+      return {
+        settlements: [],
+        settledVaults: 0,
+        settledVouchers: 0,
+        totalDeltaStroops: "0",
+        skippedExpired: 0,
+        errors: ["Settlement already in progress"],
+      };
+    }
 
-    const now = Math.floor(Date.now() / 1000);
-    const canSubmitOnChain = Boolean(
-      this.config.vaultContractId && this.config.providerSecretKey,
-    );
+    this.settling = true;
+    try {
+      const vaults = this.store.listVaults();
+      const groups = new Map<
+        string,
+        { providerAddress: string; onChain: boolean; vaults: typeof vaults }
+      >();
 
-    for (const [providerAddress, providerVaults] of byProvider.entries()) {
-      let batchDelta = 0n;
-      let batchVouchers = 0;
-      const latestVouchers: SignedVoucher[] = [];
+      for (const v of vaults) {
+        const delta = BigInt(v.pending_cumulative) - BigInt(v.settled);
+        if (delta > 0n && v.status !== "Closed") {
+          const onChain = v.on_chain === 1;
+          const key = `${v.provider_address}:${onChain ? "1" : "0"}`;
+          const existing = groups.get(key) ?? {
+            providerAddress: v.provider_address,
+            onChain,
+            vaults: [],
+          };
+          existing.vaults.push(v);
+          groups.set(key, existing);
+        }
+      }
 
-      for (const v of providerVaults) {
-        const latest = this.store.db
-          .prepare(
-            "SELECT * FROM vouchers WHERE vault_id = ? AND settled_tx_hash IS NULL ORDER BY nonce DESC LIMIT 1",
-          )
-          .get(v.id) as unknown as VoucherRow | undefined;
+      const settlements: SettlementRow[] = [];
+      let settledVaults = 0;
+      let settledVouchers = 0;
+      let grandTotalDelta = 0n;
+      let skippedExpired = 0;
+      const errors: string[] = [];
 
-        if (latest) {
+      const now = Math.floor(Date.now() / 1000);
+
+      for (const group of groups.values()) {
+        const { providerAddress, onChain, vaults: providerVaults } = group;
+        const settleableVaults: typeof providerVaults = [];
+        const latestVouchers: SignedVoucher[] = [];
+
+        for (const v of providerVaults) {
+          const latest = this.store.db
+            .prepare(
+              `SELECT * FROM vouchers
+               WHERE vault_id = ? AND settled_tx_hash IS NULL
+                 AND (expires_at = 0 OR expires_at > ?)
+               ORDER BY nonce DESC LIMIT 1`,
+            )
+            .get(v.id, now) as unknown as VoucherRow | undefined;
+
+          if (!latest) {
+            skippedExpired++;
+            continue;
+          }
+
+          settleableVaults.push(v);
           latestVouchers.push({
             domainId: this.config.domainId,
             vaultId: String(latest.vault_id),
@@ -87,95 +140,137 @@ export class BatchSettler {
             signature: latest.signature,
           });
         }
-      }
 
-      let txHash = crypto.randomBytes(32).toString("hex");
-      let mode: "soroban" | "sandbox" = "sandbox";
-
-      if (canSubmitOnChain && latestVouchers.length > 0) {
-        try {
-          const kp = Keypair.fromSecret(this.config.providerSecretKey);
-          const { xdr } = await buildBatchSettleTx({
-            rpcUrl: this.config.sorobanRpcUrl,
-            networkPassphrase: this.config.networkPassphrase,
-            vaultContractId: this.config.vaultContractId,
-            provider: kp.publicKey(),
-            vouchers: latestVouchers,
-          });
-          const tx = TransactionBuilder.fromXDR(xdr, this.config.networkPassphrase);
-          tx.sign(kp);
-          const res = await submitSignedTx({
-            rpcUrl: this.config.sorobanRpcUrl,
-            networkPassphrase: this.config.networkPassphrase,
-            signedXdr: tx.toXDR(),
-          });
-          txHash = res.hash;
-          mode = "soroban";
-        } catch {
-          // If vault was created in local sandbox (not on-chain), fall back cleanly to sandbox batch
-          mode = "sandbox";
+        if (settleableVaults.length === 0) {
+          continue;
         }
-      }
 
-      for (const v of providerVaults) {
-        const delta = BigInt(v.pending_cumulative) - BigInt(v.settled);
-        batchDelta += delta;
-        settledVaults++;
+        let txHash = crypto.randomBytes(32).toString("hex");
+        let mode: "soroban" | "sandbox" = "sandbox";
 
-        const res = this.store.db
+        if (onChain) {
+          if (!this.config.vaultContractId) {
+            errors.push(
+              `Cannot settle on-chain vaults for ${providerAddress}: VAULT_CONTRACT_ID is not configured`,
+            );
+            continue;
+          }
+
+          const kp = this.resolveProviderKeypair(providerAddress);
+          if (!kp) {
+            errors.push(
+              `No signing key configured for on-chain provider ${providerAddress}; settle via Freighter in the UI`,
+            );
+            continue;
+          }
+
+          try {
+            const { xdr } = await buildBatchSettleTx({
+              rpcUrl: this.config.sorobanRpcUrl,
+              networkPassphrase: this.config.networkPassphrase,
+              vaultContractId: this.config.vaultContractId,
+              provider: kp.publicKey(),
+              vouchers: latestVouchers,
+            });
+            const tx = TransactionBuilder.fromXDR(xdr, this.config.networkPassphrase);
+            tx.sign(kp);
+            const res = await submitSignedTx({
+              rpcUrl: this.config.sorobanRpcUrl,
+              networkPassphrase: this.config.networkPassphrase,
+              signedXdr: tx.toXDR(),
+            });
+            if (res.status !== "SUCCESS") {
+              errors.push(
+                `On-chain batch_settle for ${providerAddress} returned status ${res.status} (tx: ${res.hash})`,
+              );
+              continue;
+            }
+            txHash = res.hash;
+            mode = "soroban";
+          } catch (err) {
+            errors.push(
+              `On-chain batch_settle failed for ${providerAddress}: ${
+                err instanceof Error ? err.message : String(err)
+              }`,
+            );
+            continue;
+          }
+        }
+
+        let batchDelta = 0n;
+        let batchVouchers = 0;
+
+        for (let i = 0; i < settleableVaults.length; i++) {
+          const v = settleableVaults[i];
+          const latest = latestVouchers[i];
+          const settledCumulative = BigInt(latest.cumulativeAmount);
+          const delta = settledCumulative - BigInt(v.settled);
+          if (delta <= 0n) continue;
+
+          batchDelta += delta;
+          settledVaults++;
+
+          const res = this.store.db
+            .prepare(
+              "UPDATE vouchers SET settled_tx_hash = ? WHERE vault_id = ? AND nonce <= ? AND settled_tx_hash IS NULL",
+            )
+            .run(txHash, v.id, Number(latest.nonce));
+          batchVouchers += Number(res.changes);
+
+          this.store.db
+            .prepare(
+              "UPDATE vaults SET settled = ?, settled_nonce = ?, updated_at = ? WHERE id = ?",
+            )
+            .run(latest.cumulativeAmount, Number(latest.nonce), now, v.id);
+        }
+
+        if (batchDelta <= 0n) continue;
+
+        const fee = (batchDelta * BigInt(this.config.feeBps)) / 10_000n;
+        grandTotalDelta += batchDelta;
+        settledVouchers += batchVouchers;
+
+        const sRes = this.store.db
           .prepare(
-            "UPDATE vouchers SET settled_tx_hash = ? WHERE vault_id = ? AND settled_tx_hash IS NULL",
+            `INSERT INTO settlements (provider_address, tx_hash, voucher_count, total_delta, fee_amount, mode, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)`,
           )
-          .run(txHash, v.id);
-        batchVouchers += Number(res.changes);
+          .run(
+            providerAddress,
+            txHash,
+            batchVouchers,
+            batchDelta.toString(),
+            fee.toString(),
+            mode,
+            now,
+          );
 
-        this.store.db
-          .prepare(
-            "UPDATE vaults SET settled = ?, settled_nonce = ?, updated_at = ? WHERE id = ?",
-          )
-          .run(v.pending_cumulative, v.last_nonce, now, v.id);
-      }
+        const settlement = this.store.db
+          .prepare("SELECT * FROM settlements WHERE id = ?")
+          .get(Number(sRes.lastInsertRowid)) as unknown as SettlementRow;
+        settlements.push(settlement);
 
-      const fee = (batchDelta * BigInt(this.config.feeBps)) / 10_000n;
-      grandTotalDelta += batchDelta;
-      settledVouchers += batchVouchers;
-
-      const sRes = this.store.db
-        .prepare(
-          `INSERT INTO settlements (provider_address, tx_hash, voucher_count, total_delta, fee_amount, mode, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?)`,
-        )
-        .run(
-          providerAddress,
+        this.indexer.recordLocalEvent("vault:batch_settle", {
+          provider: providerAddress,
           txHash,
-          batchVouchers,
-          batchDelta.toString(),
-          fee.toString(),
           mode,
-          now,
-        );
+          vaultCount: settleableVaults.length,
+          voucherCount: batchVouchers,
+          totalDelta: batchDelta.toString(),
+          fee: fee.toString(),
+        });
+      }
 
-      const settlement = this.store.db
-        .prepare("SELECT * FROM settlements WHERE id = ?")
-        .get(Number(sRes.lastInsertRowid)) as unknown as SettlementRow;
-      settlements.push(settlement);
-
-      this.indexer.recordLocalEvent("vault:batch_settle", {
-        provider: providerAddress,
-        txHash,
-        mode,
-        vaultCount: providerVaults.length,
-        voucherCount: batchVouchers,
-        totalDelta: batchDelta.toString(),
-        fee: fee.toString(),
-      });
+      return {
+        settlements,
+        settledVaults,
+        settledVouchers,
+        totalDeltaStroops: grandTotalDelta.toString(),
+        skippedExpired,
+        errors,
+      };
+    } finally {
+      this.settling = false;
     }
-
-    return {
-      settlements,
-      settledVaults,
-      settledVouchers,
-      totalDeltaStroops: grandTotalDelta.toString(),
-    };
   }
 }

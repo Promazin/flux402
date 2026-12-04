@@ -153,4 +153,179 @@ describe("Flux402 HTTP 402 Gateway & Batch Settler", () => {
     expect(stats.settlementBatches).toBe(1);
     expect(stats.compressionRatio).toBe(2);
   });
+
+  it("enforces provider binding, domainId match, header validation, and atomic concurrency", async () => {
+    srv = await buildServer({ dbPath: ":memory:" });
+    const { app, config } = srv;
+    const kp = await generateAgentKeypair();
+
+    // Open vault bound to provider 1 (/v1/metered/summarize)
+    const createRes = await app.inject({
+      method: "POST",
+      url: "/api/vaults",
+      payload: {
+        consumer: "GCONSUMERFLUX402TESTXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX",
+        providerId: 1,
+        signerPubkey: kp.publicKeyHex,
+        deposited: "20000",
+        maxSpend: "20000",
+      },
+    });
+    const { vault } = createRes.json();
+
+    // Calling provider 2 (/v1/metered/oracle) with vault bound to provider 1 -> 403
+    const vWrongProvider = await signVoucher(
+      {
+        domainId: config.domainId,
+        vaultId: vault.id,
+        cumulativeAmount: 2_000n,
+        nonce: 1n,
+        expiresAt: 0n,
+      },
+      kp.privateKeyHex,
+    );
+    const mismatchRes = await app.inject({
+      method: "GET",
+      url: "/v1/metered/oracle",
+      headers: buildVoucherHeaders(vWrongProvider),
+    });
+    expect(mismatchRes.statusCode).toBe(403);
+    expect(mismatchRes.json().error).toBe("provider_mismatch");
+
+    // Wrong domainId -> 400
+    const vWrongDomain = await signVoucher(
+      {
+        domainId: "00".repeat(32),
+        vaultId: vault.id,
+        cumulativeAmount: 5_000n,
+        nonce: 1n,
+        expiresAt: 0n,
+      },
+      kp.privateKeyHex,
+    );
+    const domainRes = await app.inject({
+      method: "POST",
+      url: "/v1/metered/summarize",
+      headers: buildVoucherHeaders(vWrongDomain),
+      payload: { text: "Wrong domain" },
+    });
+    expect(domainRes.statusCode).toBe(400);
+    expect(domainRes.json().error).toBe("domain_mismatch");
+
+    // Malformed numeric header -> 400
+    const badHeaderRes = await app.inject({
+      method: "POST",
+      url: "/v1/metered/summarize",
+      headers: {
+        ...buildVoucherHeaders(vWrongProvider),
+        [FLUX402_HEADERS.NONCE]: "not-a-number",
+      },
+      payload: { text: "Malformed" },
+    });
+    expect(badHeaderRes.statusCode).toBe(400);
+
+    // Concurrent requests with same nonce=1 -> exactly one 200 and one 409
+    const v1 = await signVoucher(
+      {
+        domainId: config.domainId,
+        vaultId: vault.id,
+        cumulativeAmount: 5_000n,
+        nonce: 1n,
+        expiresAt: 0n,
+      },
+      kp.privateKeyHex,
+    );
+    const [c1, c2] = await Promise.all([
+      app.inject({
+        method: "POST",
+        url: "/v1/metered/summarize",
+        headers: buildVoucherHeaders(v1),
+        payload: { text: "Concurrent A" },
+      }),
+      app.inject({
+        method: "POST",
+        url: "/v1/metered/summarize",
+        headers: buildVoucherHeaders(v1),
+        payload: { text: "Concurrent B" },
+      }),
+    ]);
+    const codes = [c1.statusCode, c2.statusCode].sort();
+    expect(codes).toEqual([200, 409]);
+  });
+
+  it("does not fake settlement for on-chain vaults without matching provider key and skips expired vouchers", async () => {
+    srv = await buildServer({
+      dbPath: ":memory:",
+      vaultContractId: "CCLYZ327UG5BMLZA4MSIU27G7CBHRRQ4FQMTDGZ5JIXHOYOLAP2OO4GZ",
+    });
+    const { app, config, store } = srv;
+    const kp = await generateAgentKeypair();
+
+    // 1. On-chain vault without provider key -> settler reports error and leaves pending
+    const onChainRes = await app.inject({
+      method: "POST",
+      url: "/api/vaults",
+      payload: {
+        onChainVaultId: 42,
+        onChain: true,
+        consumer: "GCONSUMERFLUX402TESTXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX",
+        providerId: 1,
+        signerPubkey: kp.publicKeyHex,
+        deposited: "20000",
+        maxSpend: "20000",
+      },
+    });
+    expect(onChainRes.statusCode).toBe(201);
+    expect(onChainRes.json().vault.id).toBe(42);
+    expect(onChainRes.json().vault.on_chain).toBe(1);
+
+    const vOnChain = await signVoucher(
+      {
+        domainId: config.domainId,
+        vaultId: 42n,
+        cumulativeAmount: 5_000n,
+        nonce: 1n,
+        expiresAt: 0n,
+      },
+      kp.privateKeyHex,
+    );
+    const callRes = await app.inject({
+      method: "POST",
+      url: "/v1/metered/summarize",
+      headers: buildVoucherHeaders(vOnChain),
+      payload: { text: "On-chain vault call" },
+    });
+    expect(callRes.statusCode).toBe(200);
+
+    // 2. Sandbox vault with an already-expired voucher in DB -> skippedExpired increments
+    const sbVault = store.createVault({
+      consumer: "GCONSUMERFLUX402TESTXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX",
+      providerId: 1,
+      providerAddress: "GBPROVIDER1FLUX402SUMMARIZERXXXXXXXXXXXXXXXXXXXXXXXXXXXX",
+      signerPubkey: kp.publicKeyHex,
+      deposited: "20000",
+      maxSpend: "20000",
+    });
+    store.recordAcceptedVoucher({
+      vaultId: sbVault.id,
+      cumulativeAmount: "5000",
+      deltaAmount: "5000",
+      nonce: 1,
+      expiresAt: 1000, // expired in the past
+      signature: "00".repeat(64),
+      endpoint: "/v1/metered/summarize",
+    });
+
+    const settleRes = await app.inject({
+      method: "POST",
+      url: "/api/settlements/run",
+    });
+    expect(settleRes.statusCode).toBe(200);
+    const body = settleRes.json();
+    expect(body.settledVaults).toBe(0);
+    expect(body.skippedExpired).toBe(1);
+    expect(body.errors.length).toBe(1);
+    expect(body.errors[0]).toMatch(/No signing key configured/);
+    expect(store.getVault(42)?.settled).toBe("0");
+  });
 });

@@ -93,7 +93,7 @@ export class SorobanIndexer {
   }
 
   getStatus(): IndexerStatus {
-    const cursor = Number(this.store.getIndexerCursor("last_ledger") ?? "0");
+    const cursor = Number(this.store.getIndexerCursor("rpc_last_ledger") ?? "0");
     return {
       mode: this.config.vaultContractId ? "soroban-rpc" : "sandbox",
       running: this.running,
@@ -105,9 +105,9 @@ export class SorobanIndexer {
   }
 
   recordLocalEvent(eventType: string, payload: unknown): void {
-    const current = Number(this.store.getIndexerCursor("last_ledger") ?? "1000");
+    const current = Number(this.store.getIndexerCursor("local_ledger") ?? "1000");
     const nextLedger = current + 1;
-    this.store.setIndexerCursor("last_ledger", String(nextLedger));
+    this.store.setIndexerCursor("local_ledger", String(nextLedger));
     this.store.insertChainEvent({
       ledger: nextLedger,
       contractId: this.config.vaultContractId || "CA_SANDBOX_METER_VAULT",
@@ -116,24 +116,109 @@ export class SorobanIndexer {
     });
   }
 
+  applyDecodedEvent(decoded: {
+    ledger: number;
+    contractId: string;
+    eventType: string;
+    payload: unknown;
+  }): void {
+    const parts = decoded.eventType.split(":");
+    const id = parts.length >= 3 ? Number(parts[2]) : NaN;
+    const p = (decoded.payload && typeof decoded.payload === "object"
+      ? decoded.payload
+      : {}) as Record<string, unknown>;
+
+    if (decoded.eventType.startsWith("vault:open:") && Number.isInteger(id)) {
+      if (p.consumer && p.provider && p.deposit && p.max_spend) {
+        this.store.reconcileVaultOpened({
+          vaultId: id,
+          consumer: String(p.consumer),
+          provider: String(p.provider),
+          deposit: String(p.deposit),
+          maxSpend: String(p.max_spend),
+        });
+      }
+    } else if (decoded.eventType.startsWith("vault:topup:") && Number.isInteger(id)) {
+      if (p.new_deposited !== undefined) {
+        this.store.reconcileVaultToppedUp({
+          vaultId: id,
+          newDeposited: String(p.new_deposited),
+        });
+      }
+    } else if (decoded.eventType.startsWith("vault:settle:") && Number.isInteger(id)) {
+      if (p.nonce !== undefined && p.cumulative_settled !== undefined) {
+        this.store.reconcileVoucherSettled({
+          vaultId: id,
+          nonce: Number(p.nonce),
+          cumulativeSettled: String(p.cumulative_settled),
+        });
+      }
+    } else if (decoded.eventType.startsWith("vault:closing:") && Number.isInteger(id)) {
+      if (p.unlock_time !== undefined) {
+        this.store.reconcileCloseRequested({
+          vaultId: id,
+          unlockTime: Number(p.unlock_time),
+        });
+      }
+    } else if (decoded.eventType.startsWith("vault:closed:") && Number.isInteger(id)) {
+      this.store.reconcileVaultClosed({ vaultId: id });
+    } else if (decoded.eventType.startsWith("reg:status:") && Number.isInteger(id)) {
+      if (typeof p.active === "boolean") {
+        this.store.reconcileProviderStatus({
+          providerId: id,
+          active: p.active,
+        });
+      }
+    }
+  }
+
+  private async fetchLatestLedger(): Promise<number> {
+    const res = await fetch(this.config.sorobanRpcUrl, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getLatestLedger" }),
+    });
+    if (!res.ok) {
+      throw new Error(`Soroban RPC HTTP ${res.status}`);
+    }
+    const json = (await res.json()) as {
+      result?: { sequence?: number };
+      error?: { message?: string };
+    };
+    if (json.error || !json.result?.sequence) {
+      throw new Error(json.error?.message ?? "Failed to fetch latest ledger");
+    }
+    return json.result.sequence;
+  }
+
   async pollOnce(): Promise<number> {
     if (!this.config.vaultContractId) {
       return 0;
     }
     this.lastPollAt = Math.floor(Date.now() / 1000);
-    const lastLedger = Number(this.store.getIndexerCursor("last_ledger") ?? "0");
+    let lastLedger = Number(this.store.getIndexerCursor("rpc_last_ledger") ?? "0");
 
     try {
+      if (lastLedger <= 0) {
+        const latestSeq = await this.fetchLatestLedger();
+        lastLedger = Math.max(1, latestSeq - 100);
+      }
+
+      const contractIds = [this.config.vaultContractId];
+      if (this.config.registryContractId) {
+        contractIds.push(this.config.registryContractId);
+      }
+
       const body = {
         jsonrpc: "2.0",
         id: 1,
         method: "getEvents",
         params: {
-          startLedger: lastLedger > 0 ? lastLedger + 1 : undefined,
+          startLedger: lastLedger + 1,
           filters: [
             {
               type: "contract",
-              contractIds: [this.config.vaultContractId],
+              contractIds,
             },
           ],
           pagination: { limit: 100 },
@@ -165,11 +250,14 @@ export class SorobanIndexer {
           eventType: decoded.eventType,
           payload: decoded.payload,
         });
+        this.applyDecodedEvent(decoded);
       }
 
       const latest = json.result?.latestLedger;
       if (latest && latest > lastLedger) {
-        this.store.setIndexerCursor("last_ledger", String(latest));
+        this.store.setIndexerCursor("rpc_last_ledger", String(latest));
+      } else {
+        this.store.setIndexerCursor("rpc_last_ledger", String(lastLedger));
       }
       this.lastError = null;
       return events.length;

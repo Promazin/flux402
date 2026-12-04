@@ -98,4 +98,43 @@ describe("Provider onboarding & dynamic 402 proxy", () => {
     });
     expect(pausedCall.statusCode).toBe(404);
   });
+
+  it("blocks SSRF private upstream URLs and enforces ADMIN_API_KEY when configured", async () => {
+    srv = await buildServer({ dbPath: ":memory:", adminApiKey: "secret-admin-key" });
+    const { app } = srv;
+
+    // Missing admin key -> 401
+    const unauth = await app.inject({
+      method: "POST",
+      url: "/api/providers",
+      payload: {
+        name: "Blocked Provider",
+        description: "Should require admin key",
+        owner: "GBOWNER1234567890",
+        payout: "GBPAYOUT1234567890",
+        endpointBase: "/v1/custom/blocked",
+        upstreamUrl: "https://example.com/api",
+        pricePerCall: "1000",
+      },
+    });
+    expect(unauth.statusCode).toBe(401);
+
+    // SSRF localhost URL -> 400 even with valid admin key
+    const ssrf = await app.inject({
+      method: "POST",
+      url: "/api/providers",
+      headers: { "x-api-key": "secret-admin-key" },
+      payload: {
+        name: "Local SSRF Provider",
+        description: "Attempts localhost SSRF",
+        owner: "GBOWNER1234567890",
+        payout: "GBPAYOUT1234567890",
+        endpointBase: "/v1/custom/ssrf",
+        upstreamUrl: "http://127.0.0.1:8080/internal",
+        pricePerCall: "1000",
+      },
+    });
+    expect(ssrf.statusCode).toBe(400);
+    expect(ssrf.json().error).toMatch(/Blocked private\/local upstream host/i);
+  });
 });
