@@ -42,23 +42,63 @@ export function createFlux402Middleware(store: FluxStore, config: AppConfig) {
         });
     }
 
-    const vaultId = Number(voucher.vaultId);
-    const vault = Number.isInteger(vaultId) ? store.getVault(vaultId) : undefined;
+    let vaultId: number;
+    let nonce: number;
+    let expiresAt: number;
+    let cumulative: bigint;
+    try {
+      vaultId = Number(voucher.vaultId);
+      nonce = Number(voucher.nonce);
+      expiresAt = Number(voucher.expiresAt);
+      cumulative = BigInt(voucher.cumulativeAmount);
+      if (
+        !Number.isInteger(vaultId) ||
+        vaultId <= 0 ||
+        !Number.isInteger(nonce) ||
+        nonce <= 0 ||
+        !Number.isInteger(expiresAt) ||
+        expiresAt < 0
+      ) {
+        throw new Error("Invalid integer field");
+      }
+    } catch {
+      return reply.code(400).send({ error: "invalid_voucher_headers" });
+    }
+
+    if (
+      voucher.domainId &&
+      voucher.domainId.toLowerCase() !== config.domainId.toLowerCase()
+    ) {
+      return reply.code(400).send({
+        error: "domain_mismatch",
+        expected: config.domainId,
+        got: voucher.domainId,
+      });
+    }
+
+    const vault = store.getVault(vaultId);
     if (!vault) {
       return reply.code(404).send({ error: "Vault not found" });
+    }
+    if (
+      vault.provider_id !== provider.id &&
+      vault.provider_address !== provider.payout
+    ) {
+      return reply.code(403).send({
+        error: "provider_mismatch",
+        message: `Vault #${vault.id} is bound to provider #${vault.provider_id}, not #${provider.id}`,
+      });
     }
     if (vault.status !== "Active") {
       return reply.code(402).send({ error: `Vault is ${vault.status}, cannot meter calls` });
     }
 
-    const expiresAt = Number(voucher.expiresAt);
     const nowSec = Math.floor(Date.now() / 1000);
     if (expiresAt > 0 && nowSec > expiresAt) {
       return reply.code(402).send({ error: "Voucher expired" });
     }
 
-    const nonce = Number(voucher.nonce);
-    if (!Number.isInteger(nonce) || nonce <= vault.last_nonce) {
+    if (nonce <= vault.last_nonce) {
       return reply.code(409).send({
         error: "stale_nonce",
         message: `Nonce ${nonce} must be greater than last accepted nonce ${vault.last_nonce}`,
@@ -67,7 +107,7 @@ export function createFlux402Middleware(store: FluxStore, config: AppConfig) {
 
     const effectiveVoucher = {
       ...voucher,
-      domainId: voucher.domainId || config.domainId,
+      domainId: config.domainId,
     };
 
     const sigValid = await verifyVoucher(effectiveVoucher, vault.signer_pubkey);
@@ -75,42 +115,25 @@ export function createFlux402Middleware(store: FluxStore, config: AppConfig) {
       return reply.code(401).send({ error: "Invalid Ed25519 voucher signature" });
     }
 
-    const cumulative = BigInt(voucher.cumulativeAmount);
-    const prevPending = BigInt(vault.pending_cumulative);
-    const delta = cumulative - prevPending;
-
-    if (delta < price) {
-      return reply.code(402).send({
-        error: "insufficient_voucher_delta",
-        required: price.toString(),
-        got: delta.toString(),
-      });
-    }
-
-    const deposited = BigInt(vault.deposited);
-    const maxSpend = BigInt(vault.max_spend);
-    const ceiling = deposited < maxSpend ? deposited : maxSpend;
-    if (cumulative > ceiling) {
-      return reply.code(402).send({
-        error: "vault_cap_exceeded",
-        cumulative: cumulative.toString(),
-        ceiling: ceiling.toString(),
-      });
-    }
-
-    store.recordAcceptedVoucher({
+    const accepted = store.acceptVoucherAtomic({
       vaultId: vault.id,
-      cumulativeAmount: cumulative.toString(),
-      deltaAmount: delta.toString(),
+      cumulativeAmount: cumulative,
+      price,
       nonce,
       expiresAt,
       signature: voucher.signature,
       endpoint,
     });
 
-    const remaining = ceiling - cumulative;
+    if (!accepted.ok) {
+      return reply.code(accepted.code).send({
+        error: accepted.error,
+        ...(accepted.details ?? {}),
+      });
+    }
+
     reply
       .header(FLUX402_HEADERS.RECEIPT_NONCE, String(nonce))
-      .header(FLUX402_HEADERS.REMAINING, remaining.toString());
+      .header(FLUX402_HEADERS.REMAINING, accepted.remaining.toString());
   };
 }

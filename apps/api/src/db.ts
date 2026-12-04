@@ -10,6 +10,7 @@ export interface ProviderRow {
   upstream_url: string;
   price_per_call: string;
   active: number;
+  on_chain: number;
   created_at: number;
 }
 
@@ -27,6 +28,7 @@ export interface VaultRow {
   settled_nonce: number;
   status: "Active" | "Closing" | "Closed";
   unlock_time: number;
+  on_chain: number;
   created_at: number;
   updated_at: number;
 }
@@ -88,6 +90,7 @@ export class FluxStore {
         upstream_url TEXT NOT NULL DEFAULT '',
         price_per_call TEXT NOT NULL,
         active INTEGER NOT NULL DEFAULT 1,
+        on_chain INTEGER NOT NULL DEFAULT 0,
         created_at INTEGER NOT NULL
       );
 
@@ -105,6 +108,7 @@ export class FluxStore {
         settled_nonce INTEGER NOT NULL DEFAULT 0,
         status TEXT NOT NULL DEFAULT 'Active',
         unlock_time INTEGER NOT NULL DEFAULT 0,
+        on_chain INTEGER NOT NULL DEFAULT 0,
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
       );
@@ -147,6 +151,17 @@ export class FluxStore {
         value TEXT NOT NULL
       );
     `);
+
+    for (const alterSql of [
+      "ALTER TABLE providers ADD COLUMN on_chain INTEGER NOT NULL DEFAULT 0;",
+      "ALTER TABLE vaults ADD COLUMN on_chain INTEGER NOT NULL DEFAULT 0;",
+    ]) {
+      try {
+        this.db.exec(alterSql);
+      } catch {
+        // Column already exists
+      }
+    }
   }
 
   private seedProviders(): void {
@@ -304,6 +319,106 @@ export class FluxStore {
       )
       .run(unlock, now, id);
     return this.getVault(id)!;
+  }
+
+  acceptVoucherAtomic(input: {
+    vaultId: number;
+    cumulativeAmount: bigint;
+    price: bigint;
+    nonce: number;
+    expiresAt: number;
+    signature: string;
+    endpoint: string;
+  }):
+    | { ok: true; voucher: VoucherRow; remaining: bigint }
+    | {
+        ok: false;
+        code: 402 | 404 | 409;
+        error: string;
+        details?: Record<string, string>;
+      } {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const vault = this.getVault(input.vaultId);
+      if (!vault) {
+        this.db.exec("ROLLBACK");
+        return { ok: false, code: 404, error: "Vault not found" };
+      }
+      if (vault.status !== "Active") {
+        this.db.exec("ROLLBACK");
+        return {
+          ok: false,
+          code: 402,
+          error: `Vault is ${vault.status}, cannot meter calls`,
+        };
+      }
+      if (input.nonce <= vault.last_nonce) {
+        this.db.exec("ROLLBACK");
+        return {
+          ok: false,
+          code: 409,
+          error: "stale_nonce",
+          details: {
+            message: `Nonce ${input.nonce} must be greater than last accepted nonce ${vault.last_nonce}`,
+          },
+        };
+      }
+
+      const prevPending = BigInt(vault.pending_cumulative);
+      const delta = input.cumulativeAmount - prevPending;
+      if (delta < input.price) {
+        this.db.exec("ROLLBACK");
+        return {
+          ok: false,
+          code: 402,
+          error: "insufficient_voucher_delta",
+          details: {
+            required: input.price.toString(),
+            got: delta.toString(),
+          },
+        };
+      }
+
+      const deposited = BigInt(vault.deposited);
+      const maxSpend = BigInt(vault.max_spend);
+      const ceiling = deposited < maxSpend ? deposited : maxSpend;
+      if (input.cumulativeAmount > ceiling) {
+        this.db.exec("ROLLBACK");
+        return {
+          ok: false,
+          code: 402,
+          error: "vault_cap_exceeded",
+          details: {
+            cumulative: input.cumulativeAmount.toString(),
+            ceiling: ceiling.toString(),
+          },
+        };
+      }
+
+      const voucher = this.recordAcceptedVoucher({
+        vaultId: vault.id,
+        cumulativeAmount: input.cumulativeAmount.toString(),
+        deltaAmount: delta.toString(),
+        nonce: input.nonce,
+        expiresAt: input.expiresAt,
+        signature: input.signature,
+        endpoint: input.endpoint,
+      });
+
+      this.db.exec("COMMIT");
+      return {
+        ok: true,
+        voucher,
+        remaining: ceiling - input.cumulativeAmount,
+      };
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // Ignore rollback errors
+      }
+      throw err;
+    }
   }
 
   recordAcceptedVoucher(input: {

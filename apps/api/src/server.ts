@@ -23,13 +23,18 @@ export async function buildServer(
   const indexer = new SorobanIndexer(store, config);
   const settler = new BatchSettler(store, indexer, config);
 
-  const app = Fastify({ logger: false });
+  const app = Fastify({ logger: false, trustProxy: true });
   const rateHits = new Map<string, { count: number; resetAt: number }>();
 
   app.addHook("onRequest", async (request, reply) => {
     if (config.rateLimitMax <= 0) return;
     const ip = request.ip || "local";
     const now = Date.now();
+    if (rateHits.size > 1000) {
+      for (const [k, v] of rateHits.entries()) {
+        if (now > v.resetAt) rateHits.delete(k);
+      }
+    }
     const entry = rateHits.get(ip);
     if (!entry || now > entry.resetAt) {
       rateHits.set(ip, { count: 1, resetAt: now + 60_000 });
